@@ -1,4 +1,9 @@
-/// 纯业务层：实体、用例与仓储接口，不含 IO 实现。纯 Dart，由 T05 实现。
-///
-/// T01 仅占位，公共 API 由对应任务按 AGENT.md 与 docs/protocol.md 实现。
+/// core_domain：纯业务层——实体、用例、仓储接口与文件源抽象。
+/// 不含 IO 实现，禁止 import Flutter 与任何平台插件（AGENT.md 硬性规则）。
 library;
+
+export 'src/entities.dart';
+export 'src/file_source.dart';
+export 'src/repositories.dart';
+export 'src/usecases.dart';
+export 'src/validation.dart';

@@ -1,7 +1,16 @@
 name: core_protocol
-description: 与 docs/protocol.md 一一对应的 API 模型、HTTP 客户端与错误码。纯 Dart，由 T05 实现。
+description: 与 docs/protocol.md 一一对应的 API 模型、HTTP 客户端与错误码。纯 Dart，不依赖 Flutter。
 publish_to: "none"
 version: 0.1.0
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  # 官方 HTTP 客户端：可注入 http.Client 做测试，支持流式请求/响应体
+  # （分块上传与 Range 下载都必须流式）。标准库 dart:io 的 HttpClient
+  # 无法在非 IO 平台使用且不易注入假实现，故引入 http。
+  http: ^1.2.0
+
+dev_dependencies:
+  test: ^1.25.0

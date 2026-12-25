@@ -1,7 +1,11 @@
 name: core_domain
-description: 纯业务层：实体、用例与仓储接口，不含 IO 实现。纯 Dart，由 T05 实现。
+description: 纯业务层：实体、用例与仓储接口，不含 IO 实现，不依赖 Flutter。
 publish_to: "none"
 version: 0.1.0
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
+
+# 零运行时依赖：实体与接口只用标准库。
+dev_dependencies:
+  test: ^1.25.0

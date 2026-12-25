@@ -1,7 +1,19 @@
 name: core_transfer
-description: 分块上传/下载引擎：续传、哈希、队列，跑在独立 isolate。纯 Dart，由 T05 实现。
+description: 分块上传/下载引擎：续传、哈希、队列，可在独立 isolate 中运行。纯 Dart，不依赖 Flutter。
 publish_to: "none"
 version: 0.1.0
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  core_domain:
+    path: ../core_domain
+  core_protocol:
+    path: ../core_protocol
+  # SHA-256 流式计算。标准库没有哈希实现，crypto 是 Dart 官方维护的
+  # 轻量包，支持 chunked conversion（边读边算，不整文件进内存）。
+  crypto: ^3.0.3
+
+dev_dependencies:
+  test: ^1.25.0

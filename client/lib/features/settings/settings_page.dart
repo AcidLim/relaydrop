@@ -23,6 +23,7 @@ class SettingsPage extends ConsumerWidget {
     final binding = session?.binding;
     final serverInfo = session?.serverInfo;
     final themeMode = ref.watch(themeModeProvider);
+    final followSystemColor = ref.watch(followSystemColorProvider);
 
     return ListView(
       padding: const EdgeInsets.all(RdSpacing.md),
@@ -47,6 +48,22 @@ class SettingsPage extends ConsumerWidget {
                     '协议 ${binding.protocolVersion} · '
                     '暂存保留 ${binding.retentionDays} 天'
                     '${session?.offline == true ? ' · 当前连不上' : ''}',
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(
+                    session?.realtimeConnected == true
+                        ? Icons.sensors
+                        : Icons.sensors_off_outlined,
+                  ),
+                  title: const Text('实时推送'),
+                  subtitle: Text(
+                    serverInfo?.websocketEnabled == false
+                        ? '服务端不支持，新文件靠定时刷新提示'
+                        : session?.realtimeConnected == true
+                        ? '已连接，新文件到达立即提示'
+                        : '未连接，暂时靠定时刷新提示（自动重连中）',
                   ),
                 ),
                 const Divider(height: 1),
@@ -106,16 +123,23 @@ class SettingsPage extends ConsumerWidget {
         Card(
           child: Column(
             children: [
-              FutureBuilder<Directory>(
-                future: ref.read(downloadDirectoryProvider)(),
-                builder: (context, snapshot) {
-                  return ListTile(
-                    leading: const Icon(Icons.folder_outlined),
-                    title: const Text('保存目录'),
-                    subtitle: Text(snapshot.data?.path ?? '正在读取…'),
-                  );
-                },
-              ),
+              if (ref.watch(androidIntegrationProvider) != null)
+                const ListTile(
+                  leading: Icon(Icons.folder_outlined),
+                  title: Text('保存目录'),
+                  subtitle: Text('下载/RelayDrop（校验完成后自动发布）'),
+                )
+              else
+                FutureBuilder<Directory>(
+                  future: ref.read(downloadDirectoryProvider)(),
+                  builder: (context, snapshot) {
+                    return ListTile(
+                      leading: const Icon(Icons.folder_outlined),
+                      title: const Text('保存目录'),
+                      subtitle: Text(snapshot.data?.path ?? '正在读取…'),
+                    );
+                  },
+                ),
               // T09：Linux 可改接收目录（portal 目录选择器）。
               if (ref.watch(linuxSettingsStoreProvider) != null) ...[
                 const Divider(height: 1),
@@ -148,6 +172,48 @@ class SettingsPage extends ConsumerWidget {
             ],
           ),
         ),
+        // T08：Android section（电池优化引导入口/token 后端），
+        // 其他平台整段隐藏（走能力探测）。
+        if (ref.watch(androidIntegrationProvider) case final integration?) ...[
+          const SizedBox(height: RdSpacing.lg),
+          Text('Android', style: theme.textTheme.titleMedium),
+          const SizedBox(height: RdSpacing.sm),
+          Card(
+            child: Column(
+              children: [
+                FutureBuilder<bool>(
+                  future: integration.isIgnoringBatteryOptimizations(),
+                  builder: (context, snapshot) {
+                    final ignoring = snapshot.data ?? false;
+                    return ListTile(
+                      leading: const Icon(Icons.battery_saver_outlined),
+                      title: const Text('忽略电池优化'),
+                      subtitle: Text(
+                        ignoring
+                            ? '已允许，后台传输不会被系统中断'
+                            : '未允许：切到后台时大文件传输可能被中断，点按去设置',
+                      ),
+                      trailing: ignoring
+                          ? const Icon(Icons.check_circle_outline)
+                          : const Icon(Icons.chevron_right),
+                      onTap: ignoring
+                          ? null
+                          : () => unawaited(
+                              integration.requestIgnoreBatteryOptimizations(),
+                            ),
+                    );
+                  },
+                ),
+                const Divider(height: 1),
+                const ListTile(
+                  leading: Icon(Icons.key_outlined),
+                  title: Text('凭证存储'),
+                  subtitle: Text('Android Keystore 加密存储，不进系统备份'),
+                ),
+              ],
+            ),
+          ),
+        ],
         // T09：Linux 桌面 section（自启/托盘/token 后端），
         // 其他平台整段隐藏（走能力探测，不写平台分支文案）。
         if (ref.watch(autostartProvider).isSupported) ...[
@@ -179,9 +245,9 @@ class SettingsPage extends ConsumerWidget {
                       subtitle: Text(
                         snapshot.hasData && !trayAvailable
                             ? '当前桌面没有托盘（StatusNotifier 不可用），'
-                                '已降级为关窗即退出；新文件仍会发桌面通知'
+                                  '已降级为关窗即退出；新文件仍会发桌面通知'
                             : '保持后台运行以便及时收到新文件通知，'
-                                '从托盘菜单可真正退出',
+                                  '从托盘菜单可真正退出',
                       ),
                       value: ref
                           .watch(linuxDesktopUiProvider)
@@ -189,10 +255,10 @@ class SettingsPage extends ConsumerWidget {
                           .closeToTray,
                       onChanged: trayAvailable
                           ? (enabled) => unawaited(
-                                ref
-                                    .read(linuxDesktopUiProvider.notifier)
-                                    .setCloseToTray(enabled),
-                              )
+                              ref
+                                  .read(linuxDesktopUiProvider.notifier)
+                                  .setCloseToTray(enabled),
+                            )
                           : null,
                     );
                   },
@@ -235,6 +301,15 @@ class SettingsPage extends ConsumerWidget {
           onSelectionChanged: (selected) {
             ref.read(themeModeProvider.notifier).set(selected.first);
           },
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.palette_outlined),
+          title: const Text('跟随系统主题色'),
+          subtitle: const Text('用系统强调色生成配色；关掉则用 RelayDrop 品牌色'),
+          value: followSystemColor,
+          onChanged: (value) =>
+              ref.read(followSystemColorProvider.notifier).set(value),
         ),
         const SizedBox(height: RdSpacing.lg),
         Text('关于', style: theme.textTheme.titleMedium),

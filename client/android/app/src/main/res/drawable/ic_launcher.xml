@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- RelayDrop 启动图标（矢量版）。
+     仓库里没有 mipmap PNG（二进制文件此前未随连接器推送），
+     用纯文本矢量图保证从仓库 clone 后可直接构建。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 背景：深青色圆角方形 -->
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M24,4h60a20,20 0,0 1,20 20v60a20,20 0,0 1,-20 20h-60a20,20 0,0 1,-20 -20v-60a20,20 0,0 1,20 -20z" />
+    <!-- 纸飞机（发送/投递意象） -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M82,26 L30,50 L48,58 L54,76 L64,62 L78,70 Z" />
+    <path
+        android:fillColor="#99F6E4"
+        android:pathData="M48,58 L82,26 L54,76 Z" />
+</vector>

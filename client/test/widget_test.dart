@@ -146,7 +146,7 @@ void main() {
     expect(find.text('Ubuntu 服务器'), findsOneWidget);
   });
 
-  testWidgets('发送页：选设备 + 路径选文件 + 发送完成，记录页待接收', (tester) async {
+  testWidgets('发送页：发送完成清空文件与进度，记录页待接收', (tester) async {
     final self = await seedBoundSelf();
     final phoneStorage = InMemorySecureStorage();
     final phone = makeService(phoneStorage);
@@ -180,6 +180,23 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, '发送'));
     await settleUntil(tester, find.textContaining('等待对方接收'));
     expect(find.textContaining('等待对方接收'), findsOneWidget);
+    // 成功后已选文件与进度条清空，发送按钮回到不可用，
+    // 不能对同一批文件再点一次发送。
+    expect(find.text('hello.txt'), findsNothing);
+    expect(find.text('还没有选择文件'), findsOneWidget);
+    expect(find.text('100%'), findsNothing);
+    final sendButton = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, '发送'),
+    );
+    expect(sendButton.onPressed, isNull);
+    // 不单独设发件箱入口，接收状态去记录页看。
+    expect(find.text('发件箱'), findsNothing);
+    expect(find.textContaining('「记录」页'), findsOneWidget);
+
+    // 成功提示几秒后自动消失，不长期占位。
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('等待对方接收'), findsNothing);
 
     await tester.tap(find.text('记录').last);
     await tester.pumpAndSettle();

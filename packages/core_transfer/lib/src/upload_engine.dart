@@ -8,8 +8,9 @@
 /// - complete 返回 incomplete_upload 时自动查位图补块再重试；
 ///   file_hash_mismatch 时整文件重传一轮（位图显示全收时无从定位坏块，
 ///   分块 PUT 幂等覆盖是唯一可靠修复），再失败则抛出；
-/// - 创建传输不做传输层重试：POST /transfers 非幂等，超时重试可能
-///   创建出两笔传输双倍预留配额。只有明确被拒的 429 才重试；
+/// - 创建传输带 Idempotency-Key（protocol §5.1），传输层失败
+///   由协议客户端自动重试一次、429 由本引擎重试，复用同一键，
+///   不会建出两笔或双倍预留配额；
 /// - 失败/取消后服务端传输保持 uploading，调用方可凭 transferId
 ///   稍后 resumeUpload（24 小时内），或显式 cancel 释放配额。
 library;
@@ -105,6 +106,21 @@ List<ChunkRange> planChunks({required int size, required int chunkSize}) {
   ];
 }
 
+/// 续传凭据已失效：服务端传输已进入终态（被拒收/取消/过期/完成），
+/// 不能再补块。调用方应清掉续传凭据、按新发送重新创建，
+/// 而不是把同一笔已结束的传输无限重试（真机 2026-12-25：
+/// 上一笔被对方拒收后点重试，旧代码抛 StateError 并被误报
+/// 「连不上服务器」，永远发不出去）。
+class ResumeStaleException implements Exception {
+  const ResumeStaleException(this.status);
+
+  /// 服务端传输当前状态（wire 名）。
+  final String status;
+
+  @override
+  String toString() => 'ResumeStaleException(status=$status)';
+}
+
 class UploadEngine {
   UploadEngine(
     this._client, {
@@ -113,8 +129,8 @@ class UploadEngine {
     this.maxCompleteRounds = 3,
     Sleeper sleeper = defaultSleeper,
     Random? random,
-  }) : _sleeper = sleeper,
-       _random = random {
+  })  : _sleeper = sleeper,
+        _random = random {
     if (maxConcurrentChunks < 1) {
       throw ArgumentError.value(
         maxConcurrentChunks,
@@ -136,6 +152,17 @@ class UploadEngine {
 
   final Sleeper _sleeper;
   final Random? _random;
+
+  String _newIdempotencyKey() {
+    final random = _random ?? Random.secure();
+    final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
+        '${hex.substring(20)}';
+  }
 
   /// 完整发送：哈希全部文件 → 创建传输 → 上传 → complete。
   ///
@@ -204,8 +231,13 @@ class UploadEngine {
         totalFiles: job.files.length,
       ),
     );
+    // 每次创建意图一个幂等键（protocol §5.1）：传输层重试
+    // （协议客户端内自动一次 + 这里的 429 重试）都复用同一键，
+    // 服务端只落一笔、不重复预留配额。
+    final idempotencyKey = _newIdempotencyKey();
     final transfer = await withRetry(
       () => _client.createTransfer(
+        idempotencyKey: idempotencyKey,
         recipientDeviceId: job.recipientDeviceId,
         message: job.message,
         preferredChunkSize: job.preferredChunkSize,
@@ -223,9 +255,13 @@ class UploadEngine {
       sleeper: _sleeper,
       cancelToken: cancelToken,
       random: _random,
+      // 带幂等键：传输层失败（拨号被重置等）也可安全退避重试，
+      // 服务端按幂等键只落一笔。真机经 FlClash Tailscale 出站
+      // 新连接偶发连续失败，只重试一次不够。
       isRetryable: (error) =>
-          error is protocol.RelayDropApiException &&
-          error.code == protocol.RelayDropErrorCode.rateLimited,
+          error is protocol.RelayDropTransportException ||
+          (error is protocol.RelayDropApiException &&
+              error.code == protocol.RelayDropErrorCode.rateLimited),
     );
     onTransferCreated?.call(transfer);
 
@@ -269,9 +305,7 @@ class UploadEngine {
       );
     }
     if (transfer.status != protocol.TransferStatus.uploading) {
-      throw StateError(
-        'cannot resume transfer in status ${transfer.status.wireName}',
-      );
+      throw ResumeStaleException(transfer.status.wireName);
     }
     _validateFileCorrespondence(transfer, files);
     return _uploadToTransfer(
@@ -434,30 +468,26 @@ class UploadEngine {
 
     Future<void> dispatch(ChunkRange range, List<int> bytes) async {
       late final Future<void> task;
-      task =
-          withRetry(
-                () => _client.putChunk(
-                  transferId: transfer.id,
-                  fileId: remote.id,
-                  index: range.index,
-                  bytes: bytes,
-                  chunkSha256: sha256OfBytes(bytes),
-                ),
-                policy: retryPolicy,
-                sleeper: _sleeper,
-                cancelToken: cancelToken,
-                random: _random,
-              )
-              .then((_) {
-                onChunkConfirmed(range);
-              })
-              .catchError((Object error, StackTrace stackTrace) {
-                firstError ??= error;
-                firstStackTrace ??= stackTrace;
-              })
-              .whenComplete(() {
-                inFlight.remove(task);
-              });
+      task = withRetry(
+        () => _client.putChunk(
+          transferId: transfer.id,
+          fileId: remote.id,
+          index: range.index,
+          bytes: bytes,
+          chunkSha256: sha256OfBytes(bytes),
+        ),
+        policy: retryPolicy,
+        sleeper: _sleeper,
+        cancelToken: cancelToken,
+        random: _random,
+      ).then((_) {
+        onChunkConfirmed(range);
+      }).catchError((Object error, StackTrace stackTrace) {
+        firstError ??= error;
+        firstStackTrace ??= stackTrace;
+      }).whenComplete(() {
+        inFlight.remove(task);
+      });
       inFlight.add(task);
       if (inFlight.length >= maxConcurrentChunks) {
         await Future.any(inFlight);

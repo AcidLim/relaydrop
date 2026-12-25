@@ -25,6 +25,7 @@ import 'package:core_protocol/core_protocol.dart' as protocol;
 import 'package:core_transfer/core_transfer.dart';
 import 'package:http/http.dart' as http;
 
+import '../data/http_client_factory.dart';
 import 'local_files.dart';
 
 /// 一次上传的结果（服务端已转 ready，等待对方接收）。
@@ -48,6 +49,19 @@ final class DownloadOutcome {
 }
 
 typedef TransferProgressCallback = void Function(TransferProgress progress);
+
+/// 本地错误（文件读不到、参数问题、isolate 内部异常等），
+/// 不是网络问题。旧代码把 isolate 里一切未知错误都误报成
+/// 「连不上服务器」，真机排查时完全看不出真实原因；
+/// 现在保留原始类型与文案透传到 UI。
+final class LocalTransferException implements Exception {
+  const LocalTransferException(this.detail);
+
+  final String detail;
+
+  @override
+  String toString() => 'LocalTransferException: $detail';
+}
 
 abstract interface class TransferRunner {
   /// 发送 [files] 到 [recipientDeviceId]。[resumeTransferId] 非 null
@@ -88,10 +102,12 @@ final class InProcessTransferRunner implements TransferRunner {
   InProcessTransferRunner({http.Client Function()? httpClientFactory})
       : _httpClientFactory = httpClientFactory;
 
-  /// 测试注入假 HTTP 层用；生产为 null（协议客户端自建）。
+  /// 测试注入假 HTTP 层用；生产为 null 时用
+  /// [createRelayDropHttpClient]（私网直连、短 idle）。
   final http.Client Function()? _httpClientFactory;
 
   final Map<String, CancelToken> _tokens = {};
+  final Map<String, http.Client> _clients = {};
   Future<void> _tail = Future<void>.value();
   bool _disposed = false;
 
@@ -120,11 +136,15 @@ final class InProcessTransferRunner implements TransferRunner {
     void Function(String transferId)? onTransferCreated,
   }) {
     return _enqueue(taskId, (token) async {
+      final httpClient =
+          _httpClientFactory?.call() ?? createRelayDropHttpClient();
+      _clients[taskId] = httpClient;
       final client = protocol.RelayDropClient(
         baseUri: baseUri,
         deviceToken: deviceToken,
-        httpClient: _httpClientFactory?.call(),
+        httpClient: httpClient,
       );
+      String? createdTransferId = resumeTransferId;
       try {
         final engine = UploadEngine(client);
         final UploadResult result;
@@ -146,8 +166,10 @@ final class InProcessTransferRunner implements TransferRunner {
             ),
             cancelToken: token,
             onProgress: onProgress,
-            onTransferCreated: (transfer) =>
-                onTransferCreated?.call(transfer.id),
+            onTransferCreated: (transfer) {
+              createdTransferId = transfer.id;
+              onTransferCreated?.call(transfer.id);
+            },
             cancelServerTransferOnCancel: true,
           );
         }
@@ -155,10 +177,47 @@ final class InProcessTransferRunner implements TransferRunner {
           transferId: result.transfer.id,
           totalBytes: result.totalBytes,
         );
+      } catch (error) {
+        if (error is! TransferCancelledException && !token.isCancelled) {
+          rethrow;
+        }
+        // 取消时已关闭任务连接打断在途请求，引擎内的服务端取消
+        // 多半没发出去；用新连接尽力释放配额。
+        if (createdTransferId != null) {
+          await _cancelServerTransfer(
+            baseUri,
+            deviceToken,
+            createdTransferId!,
+          );
+        }
+        throw const TransferCancelledException();
       } finally {
-        client.close();
+        _clients.remove(taskId);
+        httpClient.close();
       }
     });
+  }
+
+  Future<void> _cancelServerTransfer(
+    Uri baseUri,
+    String deviceToken,
+    String transferId,
+  ) async {
+    final httpClient =
+        _httpClientFactory?.call() ?? createRelayDropHttpClient();
+    try {
+      await protocol.RelayDropClient(
+        baseUri: baseUri,
+        deviceToken: deviceToken,
+        httpClient: httpClient,
+        // 取消后的清理不等满 30 秒，UI 要尽快落定。
+        requestTimeout: const Duration(seconds: 5),
+      ).cancelTransfer(transferId);
+    } catch (_) {
+      // 尽力而为：失败靠服务端过期清理，不掩盖原始取消。
+    } finally {
+      httpClient.close();
+    }
   }
 
   @override
@@ -172,10 +231,13 @@ final class InProcessTransferRunner implements TransferRunner {
     TransferProgressCallback? onProgress,
   }) {
     return _enqueue(taskId, (token) async {
+      final httpClient =
+          _httpClientFactory?.call() ?? createRelayDropHttpClient();
+      _clients[taskId] = httpClient;
       final client = protocol.RelayDropClient(
         baseUri: baseUri,
         deviceToken: deviceToken,
-        httpClient: _httpClientFactory?.call(),
+        httpClient: httpClient,
       );
       try {
         final engine = DownloadEngine(client);
@@ -198,20 +260,34 @@ final class InProcessTransferRunner implements TransferRunner {
           savedFileNames: saved,
           directoryPath: directory.path,
         );
+      } catch (error) {
+        if (error is! TransferCancelledException && token.isCancelled) {
+          throw const TransferCancelledException();
+        }
+        rethrow;
       } finally {
-        client.close();
+        _clients.remove(taskId);
+        httpClient.close();
       }
     });
   }
 
   @override
-  void cancel(String taskId) => _tokens[taskId]?.cancel();
+  void cancel(String taskId) {
+    _tokens[taskId]?.cancel();
+    // 关闭该任务的 HTTP 客户端，打断正在等响应的请求
+    // （只靠步骤间检查 token 要等 30 秒超时才生效）。
+    _clients[taskId]?.close();
+  }
 
   @override
   Future<void> dispose() async {
     _disposed = true;
     for (final token in _tokens.values) {
       token.cancel();
+    }
+    for (final client in _clients.values) {
+      client.close();
     }
   }
 }
@@ -510,6 +586,10 @@ Object _errorFromEvent(Map<String, Object?> event) {
   if (errorCode == 'RelayDropTransportException') {
     return protocol.RelayDropTransportException(errorMessage);
   }
+  if (errorCode == 'ResumeStaleException') {
+    final match = RegExp(r'status=(\w+)').firstMatch(errorMessage);
+    return ResumeStaleException(match?.group(1) ?? 'unknown');
+  }
   final code = protocol.RelayDropErrorCode.fromWire(errorCode);
   if (code != protocol.RelayDropErrorCode.unknown) {
     return protocol.RelayDropApiException(
@@ -523,7 +603,11 @@ Object _errorFromEvent(Map<String, Object?> event) {
       },
     );
   }
-  return protocol.RelayDropTransportException(errorMessage);
+  // 未知错误多为本地问题（文件/参数/isolate 内部），
+  // 不再误报传输层；保留原始类型与文案供 UI 展示排查。
+  return LocalTransferException(
+    errorCode.isEmpty ? errorMessage : '$errorCode: $errorMessage',
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +619,30 @@ void _transferIsolateMain(SendPort replyPort) {
   replyPort.send({'type': 'ready', 'commandPort': commandPort.sendPort});
 
   final tokens = <String, CancelToken>{};
+  final clients = <String, http.Client>{};
   Future<void> tail = Future<void>.value();
+
+  // 取消后用新连接尽力取消服务端传输释放配额
+  // （任务连接已被 cancel 关闭打断在途请求）。
+  Future<void> cancelServerTransfer(
+    Map<String, Object?> command,
+    String? transferId,
+  ) async {
+    if (transferId == null) return;
+    final httpClient = createRelayDropHttpClient();
+    try {
+      await protocol.RelayDropClient(
+        baseUri: Uri.parse(command['baseUri'] as String),
+        deviceToken: command['deviceToken'] as String,
+        httpClient: httpClient,
+        requestTimeout: const Duration(seconds: 5),
+      ).cancelTransfer(transferId);
+    } catch (_) {
+      // 尽力而为，失败靠服务端过期清理。
+    } finally {
+      httpClient.close();
+    }
+  }
 
   void emit(Map<String, Object?> event) => replyPort.send(event);
 
@@ -580,9 +687,12 @@ void _transferIsolateMain(SendPort replyPort) {
   Future<void> runUpload(Map<String, Object?> command) async {
     final taskId = command['taskId'] as String;
     final token = tokens[taskId]!;
+    final httpClient = createRelayDropHttpClient();
+    clients[taskId] = httpClient;
     final client = protocol.RelayDropClient(
       baseUri: Uri.parse(command['baseUri'] as String),
       deviceToken: command['deviceToken'] as String,
+      httpClient: httpClient,
     );
     String? transferId = command['resumeTransferId'] as String?;
     try {
@@ -651,13 +761,22 @@ void _transferIsolateMain(SendPort replyPort) {
         ),
       );
     } on TransferCancelledException {
+      await cancelServerTransfer(command, transferId);
       emit(stateEvent(taskId, 'cancelled', transferId: transferId));
     } catch (error) {
-      emit(
-        stateEvent(taskId, 'failed', transferId: transferId, error: error),
-      );
+      // 连接被 cancel 关闭时引擎可能抛传输错误而非取消异常；
+      // token 已取消则按取消上报。
+      if (token.isCancelled) {
+        await cancelServerTransfer(command, transferId);
+        emit(stateEvent(taskId, 'cancelled', transferId: transferId));
+      } else {
+        emit(
+          stateEvent(taskId, 'failed', transferId: transferId, error: error),
+        );
+      }
     } finally {
-      client.close();
+      clients.remove(taskId);
+      httpClient.close();
       tokens.remove(taskId);
     }
   }
@@ -667,9 +786,12 @@ void _transferIsolateMain(SendPort replyPort) {
     final token = tokens[taskId]!;
     final transferId = command['transferId'] as String;
     final directory = Directory(command['directoryPath'] as String);
+    final httpClient = createRelayDropHttpClient();
+    clients[taskId] = httpClient;
     final client = protocol.RelayDropClient(
       baseUri: Uri.parse(command['baseUri'] as String),
       deviceToken: command['deviceToken'] as String,
+      httpClient: httpClient,
     );
     try {
       emit(stateEvent(taskId, 'running', transferId: transferId));
@@ -725,11 +847,16 @@ void _transferIsolateMain(SendPort replyPort) {
     } on TransferCancelledException {
       emit(stateEvent(taskId, 'cancelled', transferId: transferId));
     } catch (error) {
-      emit(
-        stateEvent(taskId, 'failed', transferId: transferId, error: error),
-      );
+      if (token.isCancelled) {
+        emit(stateEvent(taskId, 'cancelled', transferId: transferId));
+      } else {
+        emit(
+          stateEvent(taskId, 'failed', transferId: transferId, error: error),
+        );
+      }
     } finally {
-      client.close();
+      clients.remove(taskId);
+      httpClient.close();
       tokens.remove(taskId);
     }
   }
@@ -749,10 +876,16 @@ void _transferIsolateMain(SendPort replyPort) {
         emit(stateEvent(taskId, 'queued'));
         tail = tail.then((_) => runDownload(command));
       case 'cancel':
-        tokens[command['taskId'] as String]?.cancel();
+        final taskId = command['taskId'] as String;
+        tokens[taskId]?.cancel();
+        // 关闭任务连接打断在途请求，不等步骤间检查/超时。
+        clients[taskId]?.close();
       case 'shutdown':
         for (final token in tokens.values) {
           token.cancel();
+        }
+        for (final client in clients.values) {
+          client.close();
         }
         commandPort.close();
     }

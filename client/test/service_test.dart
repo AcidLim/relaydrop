@@ -121,6 +121,22 @@ void main() {
         userMessageForError(const RelayDropTransportException('x')),
         contains('连不上服务器'),
       );
+      // 真实原因透传到文案，方便真机排查。
+      expect(
+        userMessageForError(
+          const RelayDropTransportException(
+            'network error',
+            cause: 'Connection reset by peer',
+          ),
+        ),
+        contains('Connection reset by peer'),
+      );
+      expect(
+        userMessageForError(
+          const LocalTransferException('FileSystemException: not found'),
+        ),
+        contains('本地处理失败'),
+      );
     });
   });
 
@@ -274,6 +290,32 @@ void main() {
         (await laptop.sentTransfers()).single.status,
         TransferStatus.rejected,
       );
+    });
+
+    test('上一笔被拒收后带旧续传凭据重发：自动按新发送成功', () async {
+      // 真机死循环（2026-12-25）：第一次发送成功、对方拒收，
+      // 点重试仍带旧 resumeTransferId，旧代码误报「连不上」
+      // 且永远发不出去。现在应清凭据自动新建一笔。
+      final laptop =
+          await boundService(InMemorySecureStorage(), 'laptop', '天选6 Pro');
+      final phone = await boundService(InMemorySecureStorage(), 'phone', '手机');
+      final phoneId = (await laptop.devices()).firstWhere((d) => !d.isSelf).id;
+      final source = await writeFile('a.txt', 'hello'.codeUnits);
+      final first = await laptop.send(
+        taskId: laptop.newSendTaskId(),
+        recipientDeviceId: phoneId,
+        files: [source],
+      );
+      await phone.reject((await phone.inbox()).single.id);
+      final second = await laptop.send(
+        taskId: laptop.newSendTaskId(),
+        recipientDeviceId: phoneId,
+        files: [source],
+        resumeTransferId: first.transferId,
+      );
+      expect(second.transferId, isNot(first.transferId));
+      expect(backend.transferStatus(second.transferId), 'ready');
+      expect(await phone.inbox(), hasLength(1));
     });
 
     test('发送方取消 ready 传输', () async {

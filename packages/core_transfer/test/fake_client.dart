@@ -24,6 +24,7 @@ class FakeRelayDropClient extends RelayDropClient {
   final List<String> putLog = [];
   final List<int?> downloadRangeStarts = [];
   int createCalls = 0;
+  String? lastIdempotencyKey;
   int completeCalls = 0;
   int downloadCalls = 0;
   int ackCalls = 0;
@@ -36,6 +37,7 @@ class FakeRelayDropClient extends RelayDropClient {
   Duration putDelay = Duration.zero;
   Object? createError;
   int createRateLimitTimes = 0;
+  int createTransportFailTimes = 0;
   final Map<String, List<Object>> putFailures = {};
   bool completeIncompleteOnce = false;
   void Function()? onBeforeCompleteOnce;
@@ -69,8 +71,10 @@ class FakeRelayDropClient extends RelayDropClient {
     String? message,
     int? preferredChunkSize,
     TransferType type = TransferType.files,
+    String? idempotencyKey,
   }) async {
     createCalls++;
+    lastIdempotencyKey = idempotencyKey;
     lastCreateFiles = files;
     if (createRateLimitTimes > 0) {
       createRateLimitTimes--;
@@ -81,6 +85,10 @@ class FakeRelayDropClient extends RelayDropClient {
         message: 'slow down',
         retryAfter: Duration(milliseconds: 1),
       );
+    }
+    if (createTransportFailTimes > 0) {
+      createTransportFailTimes--;
+      throw const RelayDropTransportException('network error');
     }
     if (createError != null) throw createError!;
     final id = 'transfer-${++_seq}';

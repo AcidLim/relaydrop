@@ -5,9 +5,13 @@
 /// 自己拼错误文案。
 library;
 
+import 'dart:io';
+
 import 'package:core_domain/core_domain.dart';
 import 'package:core_protocol/core_protocol.dart';
 import 'package:core_transfer/core_transfer.dart';
+
+import '../platform/transfer_runner.dart' show LocalTransferException;
 
 /// 服务器协议版本与本客户端不兼容（绑定前 server-info 协商失败）。
 class IncompatibleServerException implements Exception {
@@ -37,8 +41,14 @@ bool isTransportError(Object error) => error is RelayDropTransportException;
 String userMessageForError(Object error) {
   return switch (error) {
     RelayDropApiException e => _apiMessage(e),
-    RelayDropTransportException _ => '连不上服务器：请检查服务器地址与网络，或确认服务器正在运行。'
-        '已绑定的凭证不会因此丢失，恢复连接后下拉刷新即可。',
+    RelayDropTransportException e => '连不上服务器：请检查服务器地址与网络，或确认服务器正在运行。'
+        '已绑定的凭证不会因此丢失，恢复连接后下拉刷新即可。'
+        '${_transportDetail(e)}',
+    LocalTransferException e => '本地处理失败：${_truncate(e.detail)}。'
+        '这不是网络问题，请重新选择文件后再试。',
+    FileSystemException e => '读取本地文件失败：${e.message}'
+        '${e.path == null ? '' : '（${e.path}）'}，请重新选择文件后再试。',
+    ResumeStaleException _ => '上一笔传输已结束（被拒收/取消/过期），请重新发送。',
     IncompatibleServerException e => '服务器协议版本（${e.serverProtocolVersion}，最低要求 '
         '${e.minProtocolVersion}）与本客户端不兼容，请升级客户端或服务端。',
     HashMismatchException e => '文件「${e.fileName}」下载后校验失败，已丢弃坏文件，'
@@ -83,3 +93,21 @@ String _apiMessage(RelayDropApiException e) {
     RelayDropErrorCode.unknown => '服务器返回了未知错误（${e.rawCode}），请稍后重试。',
   };
 }
+
+
+/// 传输层错误的真实原因（拨号被重置/超时等），附在文案后
+/// 方便排查；不含 token/密码（协议层异常不带凭证）。
+String _transportDetail(RelayDropTransportException e) {
+  var detail = e.cause?.toString() ?? e.message;
+  // isolate 回传时 message 可能嵌着整串 toString，剥掉前缀。
+  detail = detail
+      .replaceFirst('RelayDropTransportException: ', '')
+      .replaceFirst('network error (cause: ', '')
+      .replaceFirst('failed reading response (cause: ', '');
+  if (detail.endsWith(')')) detail = detail.substring(0, detail.length - 1);
+  detail = _truncate(detail.trim());
+  return detail.isEmpty ? '' : '（详情：$detail）';
+}
+
+String _truncate(String text) =>
+    text.length <= 160 ? text : '${text.substring(0, 160)}…';

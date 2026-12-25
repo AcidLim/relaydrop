@@ -42,6 +42,12 @@ class _SendPageState extends ConsumerState<SendPage> {
         devices.where((d) => d.id == send.recipientDeviceId).toList();
     final recipient = matching.isEmpty ? null : matching.first;
     final isResume = send.resumeTransferId != null && !send.done;
+    // 发送成功后附言一并清空，下一次发送不带旧附言。
+    ref.listen(sendProvider.select((s) => s.done), (previous, next) {
+      if (next && _messageController.text.isNotEmpty) {
+        _messageController.clear();
+      }
+    });
 
     return ListView(
       padding: const EdgeInsets.all(RdSpacing.md),
@@ -141,13 +147,19 @@ class _SendPageState extends ConsumerState<SendPage> {
           WarningBanner(message: send.errorMessage!, icon: Icons.error_outline),
           const SizedBox(height: RdSpacing.md),
         ],
-        if (send.progress != null) ...[
+        if (send.successMessage != null) ...[
+          WarningBanner(
+            message: send.successMessage!,
+            icon: Icons.check_circle_outline,
+          ),
+          const SizedBox(height: RdSpacing.md),
+        ],
+        if (send.progress != null && !send.done) ...[
           TransferProgressBar(
             progress: send.progress,
-            label: send.done
-                ? '已发送到 ${recipient?.name ?? '目标设备'}，等待对方接收'
-                : '${send.phase == null ? '正在发送' : transferPhaseLabel(send.phase!)}'
-                    '${recipient == null ? '' : '到 ${recipient.name}'}',
+            label:
+                '${send.phase == null ? '正在发送' : transferPhaseLabel(send.phase!)}'
+                '${recipient == null ? '' : '到 ${recipient.name}'}',
             detailLabel:
                 '${formatBytes((send.totalSize * (send.progress ?? 0)).round())} / ${formatBytes(send.totalSize)}',
           ),
@@ -155,9 +167,9 @@ class _SendPageState extends ConsumerState<SendPage> {
         ],
         if (send.sending)
           OutlinedButton.icon(
-            onPressed: notifier.cancel,
+            onPressed: send.cancelling ? null : notifier.cancel,
             icon: const Icon(Icons.cancel_outlined),
-            label: const Text('取消发送'),
+            label: Text(send.cancelling ? '正在取消…' : '取消发送'),
           )
         else ...[
           RdPrimaryButton(

@@ -1,2 +1,3 @@
-// Package auth 账号、密码校验（Argon2id）与设备凭证的签发/吊销。由 T02 实现。
+// Package auth 提供密码哈希（Argon2id）、device_token 签发/校验、
+// 绑定限流，以及认证中间件注入 context 的设备身份（Principal）。
 package auth

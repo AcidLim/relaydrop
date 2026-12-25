@@ -43,6 +43,8 @@ type Storage interface {
 	List(ctx context.Context) ([]string, error)
 	// SweepTemp 删除超过 maxAge 的残留临时文件，返回删除个数。
 	SweepTemp(ctx context.Context, maxAge time.Duration) (int, error)
+	// ModTime 返回暂存对象的修改时间（孤儿回收按年龄判定，F-02）。
+	ModTime(ctx context.Context, key string) (time.Time, error)
 }
 
 const tempPrefix = ".tmp-"
@@ -240,4 +242,19 @@ func (l *Local) SweepTemp(_ context.Context, maxAge time.Duration) (int, error) 
 		}
 	}
 	return removed, nil
+}
+
+func (l *Local) ModTime(_ context.Context, key string) (time.Time, error) {
+	p, err := l.path(key)
+	if err != nil {
+		return time.Time{}, err
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return time.Time{}, ErrNotFound
+		}
+		return time.Time{}, fmt.Errorf("storage: stat: %w", err)
+	}
+	return info.ModTime(), nil
 }

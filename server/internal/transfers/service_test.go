@@ -503,7 +503,13 @@ func TestCleanupExpiryAndOrphans(t *testing.T) {
 	ready := f.readyTransfer(t, []byte("ready-data!!"))
 	// 孤儿文件：磁盘有、DB 无。
 	orphanKey := "123e4567-e89b-42d3-a456-426614174000"
-	if err := os.WriteFile(filepath.Join(f.root, orphanKey), []byte("orphan"), 0o640); err != nil {
+	orphanPath := filepath.Join(f.root, orphanKey)
+	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// F-02 孤儿回收有年龄门槛（超出上传超时才删）：把 mtime 回拨到
+	// 假时钟的当前时刻，2 小时后即超过 1 小时上传超时。
+	if err := os.Chtimes(orphanPath, f.now, f.now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -727,4 +733,104 @@ func TestCreateFilesOrderPreserved(t *testing.T) {
 				i, got.Files[i].Name, got.Files[i].ID, n, tr.Files[i].ID)
 		}
 	}
+}
+
+// TestLazyExpiryOnAcceptDownload 是 F-02 验收：过期后 accept /
+// download 立即被拒、暂存删除、配额释放、事件只推一次。
+func TestLazyExpiryOnAcceptDownload(t *testing.T) {
+	f := newFixture(t, func(cfg *transfers.Config) {
+		cfg.Retention = time.Hour
+		cfg.StorageQuota = 100
+	})
+	ctx := context.Background()
+	var events []transfers.ExpiryEvent
+	f.svc.SetExpiryNotifier(func(ev transfers.ExpiryEvent) { events = append(events, ev) })
+	ready := f.readyTransfer(t, []byte("ready-data!!")) // 12 字节占配额
+	f.now = f.now.Add(2 * time.Hour)                    // 已过期
+
+	_, err := f.svc.Accept(ctx, recipient, ready.ID)
+	expectCode(t, err, 409, "invalid_state_transition")
+	got, err := f.svc.Get(ctx, recipient, ready.ID)
+	if err != nil || got.Status != transfers.StatusExpired {
+		t.Fatalf("after lazy expiry: %+v err=%v", got, err)
+	}
+	if keys, _ := f.storage.List(ctx); len(keys) != 0 {
+		t.Fatalf("staging not cleaned: %v", keys)
+	}
+	if len(events) != 1 || events[0].Status != transfers.StatusExpired {
+		t.Fatalf("expiry events = %+v, want exactly one expired", events)
+	}
+	// 重复 accept/download 不重复推事件、不重复处理。
+	_, err = f.svc.Accept(ctx, recipient, ready.ID)
+	expectCode(t, err, 409, "invalid_state_transition")
+	_, _, err = f.svc.Download(ctx, recipient, ready.ID, ready.Files[0].ID)
+	expectCode(t, err, 409, "invalid_state_transition")
+	if len(events) != 1 {
+		t.Fatalf("expiry events after repeats = %+v", events)
+	}
+	// 配额已释放：再建一笔接近配额上限的传输应成功。
+	big := make([]byte, 90)
+	if _, err := f.svc.Create(ctx, sender, transfers.CreateInput{
+		RecipientDeviceID: recipient.DeviceID,
+		Files:             []transfers.CreateFileInput{{Name: "big.bin", Size: 90, SHA256: shaHex(big)}},
+	}); err != nil {
+		t.Fatalf("quota not released after expiry: %v", err)
+	}
+	// 收件箱不再含过期传输。
+	inbox, err := f.svc.Inbox(ctx, recipient, 50, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range inbox.Items {
+		if item.ID == ready.ID {
+			t.Fatal("expired transfer still in inbox")
+		}
+	}
+}
+
+// TestLazyExpiryUploadingTimeout：uploading 超时后 chunk/complete
+// 被拒并转 cancelled。
+func TestLazyExpiryUploadingTimeout(t *testing.T) {
+	f := newFixture(t, func(cfg *transfers.Config) { cfg.UploadTimeout = time.Hour })
+	ctx := context.Background()
+	tr := f.createAndUpload(t, []byte("partial-data"))
+	f.now = f.now.Add(2 * time.Hour)
+	_, err := f.svc.Complete(ctx, sender, tr.ID)
+	expectCode(t, err, 409, "invalid_state_transition")
+	got, _ := f.svc.Get(ctx, sender, tr.ID)
+	if got.Status != transfers.StatusCancelled {
+		t.Fatalf("status = %s, want cancelled", got.Status)
+	}
+	if keys, _ := f.storage.List(ctx); len(keys) != 0 {
+		t.Fatalf("staging not cleaned: %v", keys)
+	}
+}
+
+// TestCleanupLoopRunsAtStartup 是 F-02 启动首轮清理验收：
+// 模拟停机期间到期，RunCleanupLoop 启动即处理，不等间隔。
+func TestCleanupLoopRunsAtStartup(t *testing.T) {
+	f := newFixture(t, func(cfg *transfers.Config) { cfg.Retention = time.Hour })
+	ctx := context.Background()
+	ready := f.readyTransfer(t, []byte("ready-data!!"))
+	f.now = f.now.Add(2 * time.Hour) // 停机期间到期
+	loopCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		f.svc.RunCleanupLoop(loopCtx, time.Hour) // 间隔 1 小时
+		close(done)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, err := f.svc.Get(ctx, recipient, ready.ID)
+		if err == nil && got.Status == transfers.StatusExpired {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("startup cleanup did not expire transfer, status=%v err=%v", got, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
 }

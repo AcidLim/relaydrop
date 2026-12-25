@@ -43,6 +43,12 @@ type Config struct {
 	// BindMaxFailures / BindFailureWindow：绑定限流（默认 10 次/15 分钟）。
 	BindMaxFailures   int
 	BindFailureWindow time.Duration
+	// BindMaxConcurrent：同时进行的密码校验上限（F-01，默认 2）。
+	BindMaxConcurrent int
+	// BindRatePerIP / BindRateGlobal：每分钟绑定尝试上限
+	// （F-01，默认 20 / 60，尝试即计数）。
+	BindRatePerIP  int
+	BindRateGlobal int
 }
 
 // Service 是账号与设备业务服务。
@@ -50,8 +56,12 @@ type Service struct {
 	store     *store.Store
 	cfg       Config
 	limiter   *auth.RateLimiter
-	dummyHash string // 用户不存在时拿它走一遍校验，抹平响应时序
+	attempts  *auth.AttemptLimiter
+	bindSem   chan struct{} // 密码校验并发信号量（F-01）
+	dummyHash string        // 用户不存在时拿它走一遍校验，抹平响应时序
 	now       func() time.Time
+	// verifyPassword 可注入（测试统计并发校验数用）。
+	verifyPassword func(password, encoded string) (bool, error)
 }
 
 // NewService 创建 Service。cfg 零值字段取默认值。
@@ -62,17 +72,26 @@ func NewService(st *store.Store, cfg Config) (*Service, error) {
 	if cfg.PasswordParams.MemoryKiB == 0 {
 		cfg.PasswordParams = auth.DefaultParams
 	}
+	if cfg.BindMaxConcurrent < 0 || cfg.BindRatePerIP < 0 || cfg.BindRateGlobal < 0 {
+		return nil, fmt.Errorf("devices: bind limits must not be negative")
+	}
+	if cfg.BindMaxConcurrent == 0 {
+		cfg.BindMaxConcurrent = 2
+	}
 	// dummy 哈希用与真实相同的参数生成，保证时序接近。
 	dummy, err := auth.HashPassword("relaydrop-dummy-password-for-timing", cfg.PasswordParams)
 	if err != nil {
 		return nil, err
 	}
 	return &Service{
-		store:     st,
-		cfg:       cfg,
-		limiter:   auth.NewRateLimiter(cfg.BindMaxFailures, cfg.BindFailureWindow),
-		dummyHash: dummy,
-		now:       time.Now,
+		store:          st,
+		cfg:            cfg,
+		limiter:        auth.NewRateLimiter(cfg.BindMaxFailures, cfg.BindFailureWindow),
+		attempts:       auth.NewAttemptLimiter(cfg.BindRatePerIP, cfg.BindRateGlobal, time.Minute),
+		bindSem:        make(chan struct{}, cfg.BindMaxConcurrent),
+		dummyHash:      dummy,
+		now:            time.Now,
+		verifyPassword: auth.VerifyPassword,
 	}, nil
 }
 
@@ -133,6 +152,19 @@ type BindResult struct {
 func (s *Service) Bind(ctx context.Context, clientIP, username, password string, in BindInput) (BindResult, error) {
 	username = strings.TrimSpace(username)
 	limitKey := clientIP + "\x00" + username
+	// F-01 严格顺序：① IP/全局速率限流（尝试即计数）→
+	// ② 无阻塞信号量（满则立即 429，不做密码校验）→
+	// ③ 既有连续失败熔断。不存在用户名的 dummy 校验同样
+	// 占用信号量，成本一致、防枚举。
+	if retryAfter, limited := s.attempts.Allow(clientIP); limited {
+		return BindResult{}, &RateLimitedError{RetryAfter: retryAfter}
+	}
+	select {
+	case s.bindSem <- struct{}{}:
+	default:
+		return BindResult{}, &RateLimitedError{RetryAfter: time.Second}
+	}
+	defer func() { <-s.bindSem }()
 	if retryAfter, limited := s.limiter.Check(limitKey); limited {
 		return BindResult{}, &RateLimitedError{RetryAfter: retryAfter}
 	}
@@ -156,7 +188,7 @@ func (s *Service) Bind(ctx context.Context, clientIP, username, password string,
 	if err == nil {
 		hash = user.PasswordHash
 	}
-	ok, verr := auth.VerifyPassword(password, hash)
+	ok, verr := s.verifyPassword(password, hash)
 	if verr != nil {
 		return BindResult{}, verr
 	}

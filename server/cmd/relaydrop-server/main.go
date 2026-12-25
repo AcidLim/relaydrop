@@ -16,7 +16,15 @@
 //	RELAYDROP_DB_PATH     数据库文件路径，默认 <data_dir>/relaydrop.db
 //	RELAYDROP_STAGING_DIR 暂存文件目录，默认 <data_dir>/staging
 //	RELAYDROP_SERVER_NAME server-info 里的名称，默认 RelayDrop
-//	RELAYDROP_TRUST_PROXY 位于可信反代后时设 1（限流取 X-Forwarded-For）
+//	RELAYDROP_TRUST_PROXY 位于可信反代后时设 1（限流取 X-Forwarded-For
+//	                      最右侧 IP；开启时直连端口必须不可达，见 F-01）
+//	RELAYDROP_BIND_MAX_CONCURRENT / RELAYDROP_BIND_RATE_PER_IP /
+//	RELAYDROP_BIND_RATE_GLOBAL
+//	                      绑定并发与速率上限（默认 2 / 20 / 60，F-01）
+//	RELAYDROP_RETENTION / RELAYDROP_CLEANUP_INTERVAL /
+//	RELAYDROP_UPLOAD_TIMEOUT
+//	                      保留期/清理间隔/上传超时时长（如 168h，F-02）；
+//	                      优先于旧的 _DAYS/_HOURS 整数变量
 //	RELAYDROP_MAX_FILE_SIZE / RELAYDROP_MAX_FILES_PER_TRANSFER /
 //	RELAYDROP_MAX_TRANSFER_SIZE / RELAYDROP_STORAGE_QUOTA /
 //	RELAYDROP_DEFAULT_CHUNK_SIZE / RELAYDROP_MIN_CHUNK_SIZE /
@@ -85,14 +93,20 @@ const usage = `usage:
   relaydrop-server user add <name> create account (password via RELAYDROP_PASSWORD or prompt)`
 
 type config struct {
-	addr           string
-	dbPath         string
-	stagingDir     string
-	serverName     string
-	trustProxy     bool
-	limits         httpapi.Limits
-	wsMaxConns     int
-	wsMaxPerDevice int
+	addr              string
+	dbPath            string
+	stagingDir        string
+	serverName        string
+	trustProxy        bool
+	limits            httpapi.Limits
+	wsMaxConns        int
+	wsMaxPerDevice    int
+	bindMaxConcurrent int
+	bindRatePerIP     int
+	bindRateGlobal    int
+	retention         time.Duration
+	uploadTimeout     time.Duration
+	cleanupInterval   time.Duration
 }
 
 func loadConfig() (config, error) {
@@ -128,8 +142,6 @@ func loadConfig() (config, error) {
 		dst *int
 	}{
 		{"RELAYDROP_MAX_FILES_PER_TRANSFER", &cfg.limits.MaxFilesPerTransfer},
-		{"RELAYDROP_RETENTION_DAYS", &cfg.limits.RetentionDays},
-		{"RELAYDROP_UPLOAD_TIMEOUT_HOURS", &cfg.limits.UploadTimeoutHours},
 		{"RELAYDROP_HEARTBEAT_ONLINE_SECONDS", &cfg.limits.HeartbeatOnlineSeconds},
 	}
 	for _, v := range intVars {
@@ -153,7 +165,81 @@ func loadConfig() (config, error) {
 		}
 		*v.dst = int(n)
 	}
+	// F-01 绑定并发与速率上限（正整数校验同 envInt64）。
+	cfg.bindMaxConcurrent, cfg.bindRatePerIP, cfg.bindRateGlobal = 2, 20, 60
+	bindVars := []struct {
+		env string
+		dst *int
+	}{
+		{"RELAYDROP_BIND_MAX_CONCURRENT", &cfg.bindMaxConcurrent},
+		{"RELAYDROP_BIND_RATE_PER_IP", &cfg.bindRatePerIP},
+		{"RELAYDROP_BIND_RATE_GLOBAL", &cfg.bindRateGlobal},
+	}
+	for _, v := range bindVars {
+		n := int64(*v.dst)
+		if err := envInt64(v.env, &n); err != nil {
+			return config{}, err
+		}
+		*v.dst = int(n)
+	}
+	// F-02 时长配置：新变量优先，设置了就严格校验、禁止回退旧变量。
+	var err error
+	cfg.retention, err = envDuration("RELAYDROP_RETENTION", "RELAYDROP_RETENTION_DAYS", 24*time.Hour, 7*24*time.Hour)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.uploadTimeout, err = envDuration("RELAYDROP_UPLOAD_TIMEOUT", "RELAYDROP_UPLOAD_TIMEOUT_HOURS", time.Hour, 24*time.Hour)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.cleanupInterval, err = envDuration("RELAYDROP_CLEANUP_INTERVAL", "", 0, time.Hour)
+	if err != nil {
+		return config{}, err
+	}
+	// server-info 的整数天/小时字段按时长向上取整展示。
+	cfg.limits.RetentionDays = ceilDivDuration(cfg.retention, 24*time.Hour)
+	cfg.limits.UploadTimeoutHours = ceilDivDuration(cfg.uploadTimeout, time.Hour)
 	return cfg, nil
+}
+
+// envDuration 解析时长配置：newKey 设置时用 time.ParseDuration
+// （另支持 "7d" 天后缀），解析失败或非正数直接报错，不回退；
+// 未设置时用旧整数变量 oldKey（单位 unit）；都未设用 fallback。
+func envDuration(newKey, oldKey string, unit, fallback time.Duration) (time.Duration, error) {
+	if v := os.Getenv(newKey); v != "" {
+		d, err := parseDuration(v)
+		if err != nil || d <= 0 {
+			return 0, fmt.Errorf("invalid %s=%q: must be a positive duration (e.g. 168h)", newKey, v)
+		}
+		return d, nil
+	}
+	if oldKey != "" {
+		n := int64(fallback / unit)
+		if err := envInt64(oldKey, &n); err != nil {
+			return 0, err
+		}
+		return time.Duration(n) * unit, nil
+	}
+	return fallback, nil
+}
+
+func parseDuration(v string) (time.Duration, error) {
+	if strings.HasSuffix(v, "d") {
+		days, err := strconv.ParseFloat(strings.TrimSuffix(v, "d"), 64)
+		if err != nil {
+			return 0, err
+		}
+		return time.Duration(days * float64(24*time.Hour)), nil
+	}
+	return time.ParseDuration(v)
+}
+
+func ceilDivDuration(d, unit time.Duration) int {
+	n := int((d + unit - 1) / unit)
+	if n < 1 {
+		n = 1
+	}
+	return n
 }
 
 func envOr(key, fallback string) string {
@@ -183,7 +269,10 @@ func openService(cfg config) (*store.Store, *devices.Service, error) {
 		return nil, nil, err
 	}
 	svc, err := devices.NewService(st, devices.Config{
-		OnlineWindow: time.Duration(cfg.limits.HeartbeatOnlineSeconds) * time.Second,
+		OnlineWindow:      time.Duration(cfg.limits.HeartbeatOnlineSeconds) * time.Second,
+		BindMaxConcurrent: cfg.bindMaxConcurrent,
+		BindRatePerIP:     cfg.bindRatePerIP,
+		BindRateGlobal:    cfg.bindRateGlobal,
 	})
 	if err != nil {
 		_ = st.Close()
@@ -225,9 +314,9 @@ func serve() error {
 			DefaultChunkSize:    cfg.limits.DefaultChunkSize,
 			MinChunkSize:        cfg.limits.MinChunkSize,
 			MaxChunkSize:        cfg.limits.MaxChunkSize,
-			Retention:           time.Duration(cfg.limits.RetentionDays) * 24 * time.Hour,
-			UploadTimeout:       time.Duration(cfg.limits.UploadTimeoutHours) * time.Hour,
-			CleanupInterval:     time.Hour,
+			Retention:           cfg.retention,
+			UploadTimeout:       cfg.uploadTimeout,
+			CleanupInterval:     cfg.cleanupInterval,
 		})
 
 	// T10 WebSocket 推送：Hub 管连接与定向推送；解绑时先断开
@@ -236,6 +325,18 @@ func serve() error {
 		MaxConnections: cfg.wsMaxConns,
 		MaxPerDevice:   cfg.wsMaxPerDevice,
 	}, logger)
+	// F-02：惰性过期/清理完成转换后推送 transfer.finished。
+	transferSvc.SetExpiryNotifier(func(ev transfers.ExpiryEvent) {
+		hub.PublishToDevices(
+			[]string{ev.SenderDeviceID, ev.RecipientDeviceID},
+			notify.Event{
+				Type:              notify.EventTransferFinished,
+				TransferID:        ev.TransferID,
+				Status:            ev.Status,
+				SenderDeviceID:    ev.SenderDeviceID,
+				RecipientDeviceID: ev.RecipientDeviceID,
+			})
+	})
 	mux := httpapi.NewMux(httpapi.Deps{
 		Devices: svc,
 		Logger:  logger,

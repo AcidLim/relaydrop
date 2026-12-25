@@ -68,16 +68,11 @@ python3 tests/e2e/run_e2e.py
   数据库不含明文、服务端日志不含密码/token、CLI token 文件
   0600、数据/暂存目录权限。
 
-## 已知缺口：过期转换无法在 e2e 时限内观察
+## 过期用例（F-02 已修复）
 
-服务端保留期配置最小粒度为天（`RELAYDROP_RETENTION_DAYS >= 1`），
-后台清理固定每小时一轮且启动时不先跑一轮。脚本把一笔 ready
-传输的 `expires_at` 改到过去后等待 2 秒，状态仍为 ready，
-且 accept 仍成功——这两项记为 **SKIP** 并指向
-`docs/security-review.md` 的 F-02。清理逻辑本身由
-`server/internal/transfers` 单元测试 `TestCleanupExpiryAndOrphans`
-覆盖（假时钟）。服务端支持秒级保留期/清理间隔配置后，
-把这两项 SKIP 改为真断言即可（`--strict-expiry` 已预留）。
+脚本把一笔 ready 传输的 `expires_at` 改到过去后，读详情应
+触发惰性过期：状态转 expired、暂存清理，随后 accept 被拦截
+409。两项均为真断言，不再 SKIP；`--strict-expiry` 保留兼容。
 
 ## 说明
 

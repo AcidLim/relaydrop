@@ -90,7 +90,8 @@ object RelayDropNotifications {
     ): Notification {
         ensureChannels(context)
         val builder = builder(context, CHANNEL_EVENTS)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            // 系统图标作小图标：仓库无 mipmap PNG，且小图标本应为单色剪影。
+            .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(Notification.BigTextStyle().bigText(body))

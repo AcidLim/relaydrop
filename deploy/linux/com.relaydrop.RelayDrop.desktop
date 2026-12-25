@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=RelayDrop
+Comment=自托管多端文件传输（给设备发快递，服务器是驿站）
+Exec=relaydrop
+# 仓库暂无正式图标资产，先借系统主题的 send-to；
+# 图标落地后改为 relaydrop 并随包安装到 hicolor 主题。
+Icon=send-to
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=file;transfer;send;文件;传输;
+StartupNotify=true
+StartupWMClass=com.relaydrop.RelayDrop

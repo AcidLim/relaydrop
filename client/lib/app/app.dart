@@ -17,6 +17,9 @@ class RelayDropApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // T09：确保 Linux 桌面集成（托盘探测/注册、通知、拖拽）启动；
+    // 非 Linux 时 provider 为 null，无副作用。
+    ref.watch(linuxIntegrationProvider);
     final session = ref.watch(sessionProvider);
     return MaterialApp(
       title: 'RelayDrop',

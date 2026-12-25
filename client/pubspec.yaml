@@ -37,6 +37,13 @@ dependencies:
   # 类型（测试注入假 HTTP 层、后续定制 TLS/代理），故提升为直接依赖，
   # 依赖图不新增包。
   http: ^1.2.0
+  # T09 新增（唯一新增的第三方包）：Canonical 维护的纯 Dart D-Bus
+  # 客户端。Linux 托盘（StatusNotifier）、桌面通知、XDG portal
+  # 文件选择全走 session D-Bus，手写协议不现实；用它可避免引入
+  # tray_manager/file_picker 等带原生代码的重型插件，且能在
+  # 假总线上做协议级单元测试。Android 构建不包含其原生部分
+  # （纯 Dart，平台声明仅 linux/windows）。
+  dbus: ^0.8.1
 
 dev_dependencies:
   flutter_test:

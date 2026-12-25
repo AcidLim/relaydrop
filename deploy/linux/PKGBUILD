@@ -1,0 +1,50 @@
+# RelayDrop Linux 客户端 PKGBUILD 草案（T09，未在 Arch/CachyOS 上实测）。
+# 目标环境：CachyOS（Arch 系）+ Wayland。构建需要 Flutter SDK 与
+# GTK3 开发库；运行时只需要 gtk3 与（可选）libsecret/xdg-desktop-portal。
+#
+# 本地试用（在仓库根目录）：
+#   cp deploy/linux/PKGBUILD /tmp/relaydrop-pkg/ && cd /tmp/relaydrop-pkg
+#   makepkg -si
+# 正式发布到 AUR 前需补：正式图标、.SRCINFO、版本 tag 与校验和。
+
+pkgname=relaydrop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='自托管多端文件传输客户端（给设备发快递，服务器是驿站）'
+arch=('x86_64')
+url='https://github.com/AcidLim/relaydrop'
+license=('MIT')
+depends=('gtk3')
+# libsecret 提供 secret-tool（token 进系统钥匙串；没有则自动降级
+# 为 0600 文件）；xdg-desktop-portal 提供原生文件选择对话框
+# （没有则降级为路径填写）。两者都是可选增强，故 optdepends。
+optdepends=(
+  'libsecret: token 存入系统钥匙串（Secret Service）'
+  'xdg-desktop-portal: 原生文件选择对话框'
+)
+makedepends=('flutter' 'clang' 'cmake' 'ninja' 'pkgconf')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# 草案阶段跳过校验；打 tag 发布时换成真实 sha256。
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver/client"
+  flutter pub get
+  flutter build linux --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  local bundle='client/build/linux/x64/release/bundle'
+  # Flutter bundle 必须整体同目录运行（可执行文件按相对路径找
+  # lib/ 与 data/），装到 /opt 再软链到 /usr/bin。
+  install -d "$pkgdir/opt/$pkgname"
+  cp -a "$bundle"/. "$pkgdir/opt/$pkgname/"
+  install -d "$pkgdir/usr/bin"
+  ln -s "/opt/$pkgname/relaydrop" "$pkgdir/usr/bin/relaydrop"
+  install -Dm644 deploy/linux/com.relaydrop.RelayDrop.desktop \
+    "$pkgdir/usr/share/applications/com.relaydrop.RelayDrop.desktop"
+  # TODO(图标)：正式图标落地后安装到
+  # /usr/share/icons/hicolor/512x512/apps/relaydrop.png，
+  # 并把 .desktop 与托盘的 Icon 从 send-to 改为 relaydrop。
+}

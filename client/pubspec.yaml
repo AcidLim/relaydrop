@@ -1,26 +1,37 @@
 name: relaydrop_client
-description: RelayDrop Flutter 客户端（组装层）。T01 仅占位，工程由 T04 初始化。
+description: RelayDrop Flutter 客户端（组装层）：自适应导航、设备/发送/收件箱/设置/绑定页面。
 publish_to: "none"
 version: 0.1.0
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
-  flutter: ">=3.24.0"
+  flutter: ">=3.47.0"
 
 dependencies:
   flutter:
     sdk: flutter
-  # path 依赖的本地包（不引入 melos），T04 初始化工程时启用：
+  # Flutter 3.47+ 起 Material 组件拆到 material_ui 包（官方模板默认）
+  material_ui: ^1.1.0
+  # 状态管理（AGENT.md 已定选型）
+  flutter_riverpod: ^3.0.0
+  # path 依赖的本地包（不引入 melos）
+  design_system:
+    path: ../packages/design_system
+  platform_api:
+    path: ../packages/platform_api
+  # core_* 由 T05 并行开发，T07 接真 API 时再启用，避免与 T05 的
+  # 未完成接口耦合：
   # core_protocol:
   #   path: ../packages/core_protocol
   # core_domain:
   #   path: ../packages/core_domain
   # core_transfer:
   #   path: ../packages/core_transfer
-  # design_system:
-  #   path: ../packages/design_system
-  # platform_api:
-  #   path: ../packages/platform_api
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
 
 flutter:
   uses-material-design: true

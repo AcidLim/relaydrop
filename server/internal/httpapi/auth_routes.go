@@ -20,7 +20,7 @@ func handleServerInfo(deps Deps) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"name":                 cfg.ServerName,
 			"server_version":       cfg.ServerVersion,
-			"protocol_version":     "1.0",
+			"protocol_version":     "1.1",
 			"min_protocol_version": "1.0",
 			"features": map[string]any{
 				"websocket":            true, // T10 起支持（GET /api/v1/ws）

@@ -97,7 +97,7 @@ class RelayDropClient {
     required Uri baseUri,
     String? deviceToken,
     http.Client? httpClient,
-    this.protocolVersion = '1.0',
+    this.protocolVersion = '1.1',
     this.requestTimeout = const Duration(seconds: 30),
   }) : _apiBase = _normalizeBase(baseUri),
        _deviceToken = deviceToken,

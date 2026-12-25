@@ -84,7 +84,7 @@ func ProtocolVersionMiddleware(next http.Handler) http.Handler {
 			if major != 1 {
 				WriteErrorDetails(w, http.StatusUpgradeRequired, "protocol_version_unsupported",
 					"protocol version not supported", map[string]any{
-						"server_protocol_version": "1.0",
+						"server_protocol_version": "1.1",
 						"min_protocol_version":    "1.0",
 					})
 				return

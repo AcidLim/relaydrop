@@ -22,7 +22,7 @@ import 'repository.dart';
 import 'session_store.dart';
 
 /// 本客户端声明的协议版本（protocol.md §9）。
-const String clientProtocolVersion = '1.0';
+const String clientProtocolVersion = '1.1';
 
 /// 客户端版本（绑定时上报 app_version）。
 const String clientAppVersion = '0.1.0';

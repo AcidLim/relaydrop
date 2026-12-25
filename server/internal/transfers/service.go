@@ -125,9 +125,37 @@ func (s *Service) negotiateChunkSize(preferred *int64) int64 {
 	return v
 }
 
+// validIdempotencyKey 校验 Idempotency-Key 格式（protocol §5.1）：
+// 1–128 字符，只含可见 ASCII（0x21–0x7E，无空白与控制字符）。
+func validIdempotencyKey(key string) bool {
+	if len(key) == 0 || len(key) > 128 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x21 || key[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 // Create 创建传输（protocol §5.1）。校验顺序：接收设备 → 文件清单
 // 合法性 → 大小与配额。配额在 store 事务内全额预留。
+// 带 Idempotency-Key 时，同发送设备+同 key 已有传输则直接返回已有
+// 传输（当前状态），不重复校验请求体、不重复预留配额。
 func (s *Service) Create(ctx context.Context, p Principal, in CreateInput) (*Transfer, error) {
+	if in.IdempotencyKey != "" {
+		if !validIdempotencyKey(in.IdempotencyKey) {
+			return nil, errInvalidRequest("invalid Idempotency-Key header")
+		}
+		existing, err := s.store.GetTransferByIdempotencyKey(ctx, p.DeviceID, in.IdempotencyKey)
+		if err == nil {
+			return toTransfer(existing), nil
+		}
+		if !errors.Is(err, store.ErrTransferNotFound) {
+			return nil, err
+		}
+	}
 	if in.RecipientDeviceID == "" {
 		return nil, errInvalidRequest("recipient_device_id is required")
 	}
@@ -216,10 +244,22 @@ func (s *Service) Create(ctx context.Context, p Principal, in CreateInput) (*Tra
 		return nil, &Error{Status: 413, Code: "transfer_too_large", Message: "transfer too large"}
 	}
 	tr.TotalSize = total
+	if in.IdempotencyKey != "" {
+		key := in.IdempotencyKey
+		tr.IdempotencyKey = &key
+	}
 
 	if err := s.store.CreateTransfer(ctx, tr, s.cfg.StorageQuota); err != nil {
 		if errors.Is(err, store.ErrQuotaExceeded) {
 			return nil, &Error{Status: 507, Code: "quota_exceeded", Message: "storage quota exceeded"}
+		}
+		if errors.Is(err, store.ErrIdempotencyConflict) {
+			// 并发重复创建：另一请求已抢先落库，返回那一笔。
+			existing, gerr := s.store.GetTransferByIdempotencyKey(ctx, p.DeviceID, in.IdempotencyKey)
+			if gerr == nil {
+				return toTransfer(existing), nil
+			}
+			return nil, gerr
 		}
 		return nil, err
 	}
@@ -476,7 +516,18 @@ func (s *Service) completeLocked(ctx context.Context, p Principal, transferID st
 			return nil, errStorageUnavailable()
 		}
 		if size != f.Size || sum != f.SHA256 {
-			return nil, &Error{Status: 422, Code: "file_hash_mismatch", Message: "file hash mismatch"}
+			return nil, &Error{
+				Status:  422,
+				Code:    "file_hash_mismatch",
+				Message: "file hash mismatch",
+				Details: map[string]any{
+					"file_id":         f.ID,
+					"expected_sha256": f.SHA256,
+					"actual_sha256":   sum,
+					"expected_size":   f.Size,
+					"actual_size":     size,
+				},
+			}
 		}
 	}
 	now := s.now().UTC()

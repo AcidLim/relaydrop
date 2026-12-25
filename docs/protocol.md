@@ -1,8 +1,16 @@
 # RelayDrop 协议契约
 
-> 协议版本：`1.0`。本文是客户端与服务端之间接口的唯一契约，
+> 协议版本：`1.1`。本文是客户端与服务端之间接口的唯一契约，
 > 由 T01 维护；任何修改单独走协议变更评审，并通知受影响任务。
 > 总规划与产品定义见仓库根目录 `AGENT.md`，本文只写接口细节。
+>
+> 1.1 变更（次版本，向后兼容）：WebSocket 事件协议落地（§11，
+> `features.websocket=true`）；`POST /transfers` 支持
+> `Idempotency-Key`（§5.1）；创建响应 `files[]` 同序明文（§5.1）；
+> `file_hash_mismatch` 带 `error.details`（§5.5）；角色不符统一
+> 404、405 行为、协议头格式、账号规则等既有行为澄清明文
+> （§1.2/§1.3/§3.1/§9）。`min_protocol_version` 仍为 `1.0`，
+> 1.0 客户端可继续使用（只是没有推送与幂等键）。
 
 ## 1. 通用约定
 
@@ -38,6 +46,11 @@ Authorization: Bearer <device_token>
 - token 无效、缺失或设备已被解绑（revoked）时返回 `401 unauthorized`。
 - 账号归属校验：任何接口只能操作本账号的设备与传输。
   访问其他账号的资源一律返回 `404`（不泄露资源是否存在），不返回 `403`。
+- 角色校验同理：传输的发送方专属动作（上传分块、complete、cancel）
+  被接收方调用，或接收方专属动作（accept、reject、ack、下载）
+  被发送方调用，一律返回 `404 transfer_not_found`，
+  与传输不存在、同账号第三方设备访问完全一致，不返回 `403`/`409`。
+  客户端不得靠状态码区分「角色不对」与「传输不存在」。
 
 ### 1.3 错误格式
 
@@ -55,6 +68,13 @@ Authorization: Bearer <device_token>
 - `code` 是稳定的机器可读字符串，客户端按 `code` 分支处理，
   不得解析 `message`。`message` 供人看（英文短句），不含内部细节
   （不泄露 SQL、路径、堆栈、其他账号信息）。
+- 部分错误额外带 `error.details` 对象（如 `incomplete_upload`、
+  `file_hash_mismatch`、426），见各接口说明；客户端应容忍其缺失。
+- 未知路径返回 `404 not_found`（JSON 错误体）。
+  路径存在但方法不允许时返回 `405`，同样是 JSON 错误体
+  （`code` 为 `invalid_request`），并带 `Allow` 头列出该路径
+  允许的方法（逗号分隔，如 `GET, HEAD, POST`；`GET` 路由的
+  `HEAD` 由服务端自动应答）。`HEAD` 请求按 HTTP 语义无响应体。
 - 完整错误码表见 §8。
 
 ### 1.4 文件名规则
@@ -79,10 +99,10 @@ Authorization: Bearer <device_token>
 {
   "name": "RelayDrop",
   "server_version": "0.1.0",
-  "protocol_version": "1.0",
+  "protocol_version": "1.1",
   "min_protocol_version": "1.0",
   "features": {
-    "websocket": false,
+    "websocket": true,
     "text_transfer": false,
     "registration_enabled": false
   },
@@ -107,7 +127,7 @@ Authorization: Bearer <device_token>
 |---|---|
 | `protocol_version` | 服务端实现的协议版本（主.次） |
 | `min_protocol_version` | 服务端接受的最低客户端协议版本 |
-| `features.websocket` | 是否支持 WebSocket 推送（T10 前为 `false`） |
+| `features.websocket` | 是否支持 WebSocket 推送（§11；1.1 起为 `true`，旧服务端可能为 `false`） |
 | `features.text_transfer` | 是否支持 `type=text` 传输（第一版 `false`） |
 | `features.registration_enabled` | 是否开放注册（第一版恒为 `false`） |
 | `limits.max_file_size` | 单文件上限（字节） |
@@ -146,6 +166,12 @@ Authorization: Bearer <device_token>
 }
 ```
 
+- 账号规则（账号由管理员在服务端创建时校验，绑定时只验证凭据）：
+  用户名 1–64 字符（按 Unicode 字符计，首尾空白会被去除），
+  不得含空白字符（含全角空格等 Unicode 空白）与控制字符；
+  密码至少 8 字符。绑定请求里用户名/密码为空返回
+  `400 invalid_request`，非空但不匹配返回 `401 invalid_credentials`
+  （不区分用户不存在与密码错误，也不提示规则细节）。
 - `device.name`：1–64 字符，展示名，**不要求唯一**（见 §10 边界情况）。
 - `device.platform`：枚举 `android | linux | windows | macos | ios | cli | unknown`，
   未知值按 `unknown` 处理，不报错。
@@ -336,6 +362,27 @@ Authorization: Bearer <device_token>
 
 响应 `201`：完整的传输对象（§4），`status` 为 `uploading`，
 `files[].id` 即上传要用的 `file_id`，`chunk_size` 为协商结果。
+**响应 `files[]` 与请求 `files[]` 严格同序**：第 i 个响应文件
+对应第 i 个请求文件，客户端可按下标对应 `file_id`（同名文件也靠
+下标区分）；此后所有接口返回的传输对象 `files[]` 都保持这一顺序。
+
+#### Idempotency-Key（可选，1.1 起）
+
+创建请求可带请求头 `Idempotency-Key: <key>`，使重试安全
+（如响应丢失后不确定是否已创建）：
+
+- `key` 格式：1–128 字符，只含可见 ASCII（`0x21`–`0x7E`，
+  无空白与控制字符）；格式非法返回 `400 invalid_request`。
+  建议客户端每次创建意图生成一个 UUID 作 key。
+- 同一**发送设备** + 同一 `key` 重复创建：返回已有传输对象
+  （`201`，状态为当前状态，如已 `ready` 就返回 `ready`），
+  不新建传输、不重复预留配额、不重复建暂存文件；
+  重复请求体即使与首次不同也以已有传输为准，客户端不得
+  把同一 key 复用于不同的创建意图。并发重复创建也只落一笔。
+- 不同发送设备使用相同 `key` 互不影响。未带 key 时行为与
+  1.0 一致（每次 POST 都新建）。
+- key 与传输永久绑定（含终态后）：传输已取消/完成后再用同一
+  key 重试，返回的仍是那笔旧传输；新的发送意图必须用新 key。
 
 创建时同步校验，任一失败不创建传输、不预留配额：
 
@@ -438,7 +485,27 @@ SHA-256 与创建时声明一致；全部通过后状态转 `ready`，
 - 块未到齐：`409 incomplete_upload`，响应错误体额外带
   `error.details.missing`（每文件缺失块数），状态保持 `uploading`。
 - 整文件哈希不符：`422 file_hash_mismatch`，状态保持 `uploading`；
-  客户端应查位图并重传可疑块后重试 complete。
+  客户端应查位图并重传可疑块后重试 complete。错误体带
+  `error.details` 指明第一个校验失败的文件（1.1 起）：
+
+```json
+{
+  "error": {
+    "code": "file_hash_mismatch",
+    "message": "file hash mismatch",
+    "details": {
+      "file_id": "c3d4e5f6-0718-492a-b3c4-d5e6f708192a",
+      "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "actual_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "expected_size": 10485760,
+      "actual_size": 10485760
+    }
+  }
+}
+```
+
+  `expected_*` 是创建时声明值，`actual_*` 是服务端对暂存文件的
+  实测值；大小不符时两者大小不同。
 - **幂等**：已是 `ready`（或更靠后的状态）时重复调用返回 `200` 与当前对象，
   不报错。已是终态（cancelled/rejected/expired/completed）返回
   `409 invalid_state_transition`。
@@ -603,7 +670,8 @@ Range 语义：
 
 | HTTP | code | 含义 | 客户端建议动作 |
 |---|---|---|---|
-| 400 | `invalid_request` | 字段缺失/类型错误/文件名不合规/参数越界 | 修请求，不要重试 |
+| 400 | `invalid_request` | 字段缺失/类型错误/文件名不合规/参数越界/协议头或 Idempotency-Key 格式损坏 | 修请求，不要重试 |
+| 405 | `invalid_request` | 路径存在但方法不允许（带 `Allow` 头，§1.3） | 检查客户端版本 |
 | 401 | `unauthorized` | token 缺失、无效或设备已解绑 | 引导重新绑定 |
 | 401 | `invalid_credentials` | 绑定时用户名或密码错误 | 提示用户检查后重试 |
 | 404 | `device_not_found` | 设备不存在或不属于本账号 | 刷新设备列表 |
@@ -626,12 +694,18 @@ Range 语义：
 | 503 | `storage_unavailable` | 暂存存储不可用 | 稍后重试 |
 | 507 | `quota_exceeded` | 账号配额不足 | 等旧传输结束或联系管理员扩容 |
 
-错误响应体格式见 §1.3；`incomplete_upload` 额外带 `error.details`（§5.5）。
+错误响应体格式见 §1.3；`incomplete_upload`、`file_hash_mismatch`
+与 426 额外带 `error.details`（§5.5/§9）。
 
 ## 9. 协议版本协商
 
-- 客户端请求可带 `X-RelayDrop-Protocol: 1.0` 头声明自身协议版本；
+- 客户端请求可带 `X-RelayDrop-Protocol: 1.1` 头声明自身协议版本，
+  对全部已定义的 `/api/v1` 接口（含传输与 WebSocket 升级）生效；
   不带时服务端按路径主版本（`v1` → `1.0`）处理。
+- 头格式：`<主版本>.<次版本>`，两者均为非负十进制整数
+  （如 `1.0`、`1.1`）；只写主版本（如 `1`）按次版本 0 处理。
+  格式损坏（非数字、负数、多段如 `1.2.3` 等）返回
+  `400 invalid_request`。
 - 主版本相同、次版本不同：兼容。次版本新增字段与可选能力，
   靠 §1.1 的未知字段忽略规则与 `features` 开关降级。
 - 主版本不同，或客户端版本低于 `min_protocol_version`：
@@ -665,12 +739,81 @@ Range 语义：
    例如接收方 reject 与发送方 cancel 并发，先到者生效，
    后到者按幂等表（§6.1）返回 200 或 409，客户端以响应中的状态为准。
 
-## 11. WebSocket 推送（预留，T10 实现）
+## 11. WebSocket 推送（1.1 起）
 
-第一版不实现，`features.websocket` 为 `false`，客户端靠心跳
-`inbox_pending_count` 与手动刷新。预留约定（T10 落地时细化并升次版本）：
+`features.websocket` 为 `true` 时可用；为 `false` 或连接失败时
+客户端必须降级为心跳轮询（§3.3），功能不缺失。
 
-- 连接：`GET /api/v1/ws`，`Authorization` 头同 REST。
-- 事件为 JSON 文本帧，形如 `{"event": "transfer.ready", "transfer_id": "..."}`，
-  事件类型至少包含 `transfer.ready`、`transfer.finished`、`device.online`。
-- 推送只作通知，权威状态永远以 REST 查询为准；断线重连后客户端全量刷新收件箱。
+### 11.1 连接
+
+- `GET /api/v1/ws`，WebSocket 升级（RFC 6455，版本 13），
+  鉴权同 REST：`Authorization: Bearer <device_token>`。
+  不支持 query 传 token（防 token 进日志）。
+- 错误（升级前以普通 JSON 错误体返回，§1.3 格式）：
+  token 缺失/无效/已解绑 → `401 unauthorized`；
+  非升级请求 → `400 invalid_request`；
+  连接数超限（全局/账号/设备）→ `429 rate_limited` + `Retry-After` 头，
+  客户端退避后重试。
+- 连接上限默认值：全局 256、单账号 64、单设备 4（服务端可配置）。
+- 服务端不校验 Origin（鉴权走请求头非 Cookie，无 CSWSH）；
+  不支持扩展与子协议协商，客户端不得请求 permessage-deflate。
+
+### 11.2 帧与心跳
+
+- 服务端→客户端：JSON 文本帧，一帧一个事件（§11.3）。
+  客户端→服务端：仅允许文本帧 `{"event":"ping"}`，
+  服务端回 `{"event":"pong",...}`；其他文本消息忽略（向前兼容）；
+  二进制消息以 close 1003 断开。单条客户端消息上限 64KiB（超限 close 1009）。
+- 原生控制帧：服务端每 30 秒发 ping，客户端须回 pong（主流库自动）；
+  服务端 75 秒内未收到任何帧（含 pong/消息）判定假死并断开。
+  客户端也可主动发原生 ping，服务端回 pong。
+- 慢消费者：服务端每连接缓冲 64 帧，缓冲满即以 close 1013 断开；
+  客户端重连后必须 REST 对账（§11.4），不得假设事件不丢。
+- 服务端关机以 close 1001 断开；设备解绑以 close 1000 断开其连接。
+
+### 11.3 事件载荷
+
+通用字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `event` | string | 事件类型（下表） |
+| `seq` | int | 每条连接独立的投递序号：hello 为 0，其后逐帧 +1；pong 携带当前序号不自增。序号跳跃=本连接丢帧，客户端应触发对账。重连后从 0 重新计 |
+| `ts` | string | 服务端事件时间，UTC RFC 3339 秒精度 |
+
+事件类型：
+
+| event | 触发 | 定向 | 额外字段 |
+|---|---|---|---|
+| `hello` | 连接建立后第一帧 | 本连接 | `device_id`（本机）、`ping_interval_seconds`（服务端 ping 间隔） |
+| `pong` | 回复客户端应用层 ping | 本连接 | 无 |
+| `transfer.ready` | 传输转入 ready（complete 成功） | 发送+接收设备 | `transfer_id`、`status`="ready"、`sender_device_id`、`recipient_device_id` |
+| `transfer.updated` | 传输非终态变更（accept 成功） | 发送+接收设备 | 同上，`status`="accepted" |
+| `transfer.finished` | 传输进入终态（ack/reject/cancel 成功） | 发送+接收设备 | 同上，`status` ∈ completed/rejected/cancelled/expired |
+| `device.online` | 同账号某设备第一条 WS 连接建立 | 同账号其他设备 | `device_id` |
+| `device.offline` | 同账号某设备最后一条 WS 连接断开 | 同账号其他设备 | `device_id` |
+| `device.revoked` | 同账号某设备被解绑（其连接随即被关闭） | 同账号其他设备 | `device_id` |
+
+示例：
+
+```json
+{"event":"hello","seq":0,"ts":"2026-12-25T04:00:00Z","device_id":"7a1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d","ping_interval_seconds":30}
+{"event":"transfer.ready","seq":1,"ts":"2026-12-25T04:01:00Z","transfer_id":"b2c3d4e5-f607-4819-a2b3-c4d5e6f70819","status":"ready","sender_device_id":"3f6b0f62-1c2a-4b7e-9d01-2a3b4c5d6e7f","recipient_device_id":"7a1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"}
+{"event":"device.online","seq":2,"ts":"2026-12-25T04:02:00Z","device_id":"3f6b0f62-1c2a-4b7e-9d01-2a3b4c5d6e7f"}
+```
+
+### 11.4 语义约定
+
+- 推送只作提示：载荷只带 ID 与状态，权威状态永远以 REST 查询为准；
+  客户端收到事件后刷新对应列表，不得仅凭事件改本地状态机。
+- 幂等重复调用（如已 ready 时再 complete）可能重复发同状态事件，
+  客户端刷新后自然对齐，无需去重。
+- 未知事件类型与未知字段客户端必须忽略（向前兼容）。
+- `device.online/offline` 是 WS 在线信号，与 §3.2 心跳推导的
+  `online` 是两个信号；展示以 REST 设备列表为准。
+- 客户端断线自动重连须指数退避（建议 1s 起、×2、30s 封顶、带抖动）；
+  每次重连收到 hello 后必须全量对账（收件箱+设备列表）；
+  断线期间以心跳轮询兜底（§3.3）。
+- 后台清理触发的过期/取消当前不推送（实现限制）；
+  协议预留 `transfer.finished` 的 expired/cancelled 状态供后续补齐，
+  客户端须已能处理。

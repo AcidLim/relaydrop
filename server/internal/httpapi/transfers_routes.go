@@ -61,7 +61,10 @@ func PrincipalFromContext(ctx context.Context) (transfers.Principal, bool) {
 }
 
 // RegisterTransferRoutes 在 mux 上注册全部传输路由。
-// 逐方法注册（不用无方法 pattern 做兜底，避免与通配路由冲突 panic）。
+// 与 auth/devices 路由一致（protocol §1.3/§9）：每条路由套协议版本
+// 检查；同路径其他方法返回 JSON 405 + Allow 头；未知子路径返回
+// JSON 404 not_found。逐方法注册（不用无方法 pattern 做兜底，
+// 避免与通配路由冲突 panic）。
 func RegisterTransferRoutes(mux *http.ServeMux, deps TransferDeps) {
 	h := &transferHandlers{svc: deps.Service, currentDevice: deps.CurrentDevice}
 	if h.currentDevice == nil {
@@ -69,18 +72,83 @@ func RegisterTransferRoutes(mux *http.ServeMux, deps TransferDeps) {
 			return PrincipalFromContext(r.Context())
 		}
 	}
-	mux.HandleFunc("POST /api/v1/transfers", h.create)
-	mux.HandleFunc("GET /api/v1/transfers", h.list)
-	mux.HandleFunc("GET /api/v1/transfers/{id}", h.get)
-	mux.HandleFunc("PUT /api/v1/transfers/{id}/files/{fid}/chunks/{index}", h.uploadChunk)
-	mux.HandleFunc("GET /api/v1/transfers/{id}/files/{fid}", h.fileProgress)
-	mux.HandleFunc("GET /api/v1/transfers/{id}/files/{fid}/content", h.download)
-	mux.HandleFunc("POST /api/v1/transfers/{id}/complete", h.complete)
-	mux.HandleFunc("POST /api/v1/transfers/{id}/accept", h.accept)
-	mux.HandleFunc("POST /api/v1/transfers/{id}/reject", h.reject)
-	mux.HandleFunc("POST /api/v1/transfers/{id}/cancel", h.cancel)
-	mux.HandleFunc("POST /api/v1/transfers/{id}/ack", h.ack)
-	mux.HandleFunc("GET /api/v1/inbox", h.inbox)
+	routes := []struct {
+		pattern string
+		methods map[string]http.HandlerFunc
+	}{
+		{"/api/v1/transfers", map[string]http.HandlerFunc{
+			http.MethodPost: h.create, http.MethodGet: h.list}},
+		{"/api/v1/transfers/{id}", map[string]http.HandlerFunc{
+			http.MethodGet: h.get}},
+		{"/api/v1/transfers/{id}/files/{fid}/chunks/{index}", map[string]http.HandlerFunc{
+			http.MethodPut: h.uploadChunk}},
+		{"/api/v1/transfers/{id}/files/{fid}", map[string]http.HandlerFunc{
+			http.MethodGet: h.fileProgress}},
+		{"/api/v1/transfers/{id}/files/{fid}/content", map[string]http.HandlerFunc{
+			http.MethodGet: h.download}},
+		{"/api/v1/transfers/{id}/complete", map[string]http.HandlerFunc{
+			http.MethodPost: h.complete}},
+		{"/api/v1/transfers/{id}/accept", map[string]http.HandlerFunc{
+			http.MethodPost: h.accept}},
+		{"/api/v1/transfers/{id}/reject", map[string]http.HandlerFunc{
+			http.MethodPost: h.reject}},
+		{"/api/v1/transfers/{id}/cancel", map[string]http.HandlerFunc{
+			http.MethodPost: h.cancel}},
+		{"/api/v1/transfers/{id}/ack", map[string]http.HandlerFunc{
+			http.MethodPost: h.ack}},
+		{"/api/v1/inbox", map[string]http.HandlerFunc{
+			http.MethodGet: h.inbox}},
+	}
+	for _, rt := range routes {
+		allow := allowHeader(rt.methods)
+		for method, fn := range rt.methods {
+			mux.Handle(method+" "+rt.pattern, ProtocolVersionMiddleware(fn))
+		}
+		// 传输路由无字面量/通配同级冲突，可额外覆盖 HEAD；
+		// GET 路由由 ServeMux 自动应答 HEAD，不注册 HEAD 兜底。
+		methods405 := append([]string{}, allMethods...)
+		if _, hasGet := rt.methods[http.MethodGet]; !hasGet {
+			methods405 = append(methods405, http.MethodHead)
+		}
+		for _, m := range methods405 {
+			if _, ok := rt.methods[m]; ok {
+				continue
+			}
+			mux.HandleFunc(m+" "+rt.pattern, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Allow", allow)
+				WriteError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed")
+			})
+		}
+	}
+	// 未知子路径（如 /transfers/{id}/unknown）JSON 404，
+	// 与主 mux 的 "/" 兜底一致；具体路由与 405 兜底更具体，优先匹配。
+	mux.HandleFunc("/api/v1/transfers/", func(w http.ResponseWriter, r *http.Request) {
+		WriteError(w, http.StatusNotFound, "not_found", "path not found")
+	})
+}
+
+// allMethods 是 405 兜底覆盖的标准方法集合。不含 HEAD：
+// HEAD 通配兜底会与同级字面量 GET 路由冲突 panic
+// （如 HEAD /devices/{id} vs GET /devices/me 的 405 兜底），
+// 且 HEAD 响应本就无体；GET 路由的 HEAD 由 ServeMux 自动应答。
+var allMethods = []string{
+	http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch,
+	http.MethodDelete, http.MethodOptions, http.MethodTrace,
+}
+
+// allowHeader 生成 Allow 头值：允许的方法按 allMethods 顺序列出；
+// 含 GET 时附带 HEAD（ServeMux 自动应答）。
+func allowHeader(methods map[string]http.HandlerFunc) string {
+	var allowed []string
+	for _, m := range allMethods {
+		if _, ok := methods[m]; ok {
+			allowed = append(allowed, m)
+			if m == http.MethodGet {
+				allowed = append(allowed, http.MethodHead)
+			}
+		}
+	}
+	return strings.Join(allowed, ", ")
 }
 
 type transferHandlers struct {
@@ -132,6 +200,8 @@ func (h *transferHandlers) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, &transfers.Error{Status: 400, Code: "invalid_request", Message: "invalid JSON body"})
 		return
 	}
+	// Idempotency-Key 可选（protocol §5.1）；格式校验在 service 层。
+	in.IdempotencyKey = r.Header.Get("Idempotency-Key")
 	tr, err := h.svc.Create(r.Context(), p, in)
 	if err != nil {
 		writeError(w, err)

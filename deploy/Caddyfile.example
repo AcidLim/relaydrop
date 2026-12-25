@@ -1,3 +1,35 @@
-# RelayDrop HTTPS 反代示例占位 —— 由 T11 完成。
-# 需覆盖三种部署：有域名自动证书 / 无域名内网与 Tailscale / 自签 + 指纹固定（见 AGENT.md 第 7 节）。
-# TODO(T11): reverse_proxy 到 relaydrop-server 监听端口
+# RelayDrop 的 Caddy 反向代理示例。三种场景选一种，删掉其余部分。
+# 详细说明与注意事项见 docs/deploy.md「HTTPS 三种场景」。
+#
+# 前提：RelayDrop 服务端监听 127.0.0.1:8080（Compose 默认即如此；
+# systemd 部署把 RELAYDROP_ADDR 设为 127.0.0.1:8080）。
+# 服务端只讲明文 HTTP，TLS 由 Caddy 在这里终止。
+
+# ── 场景一：有域名（推荐，自动申请/续期 Let's Encrypt 证书）────────────
+# 前提：域名 DNS 已指向这台服务器，防火墙放行 80/443。
+# 客户端里填的服务器地址就是 https://relay.example.com
+relay.example.com {
+	reverse_proxy 127.0.0.1:8080
+	# 文件分块上传/下载可能持续很久，不要给请求体设大小上限，
+	# 也不要开响应缓冲；Caddy 默认行为即可，这里不加额外限制。
+}
+
+# ── 场景二：无域名，走 Tailscale / 局域网 ─────────────────────────────
+# 其实不需要 Caddy：客户端直接填 http://100.x.y.z:8080（Tailscale 地址）
+# 或 http://192.168.x.y:8080（局域网地址）即可。流量在 Tailscale 的
+# WireGuard 隧道里是加密的；纯局域网明文则只适合可信的家庭网络。
+# 客户端对非本机明文 HTTP 会弹警告，这是预期行为，确认地址无误后继续。
+#
+# 如果已启用 Tailscale 的 HTTPS 证书功能，也可以用 tailscale serve
+# 拿到 *.ts.net 的正规证书，命令见 docs/deploy.md，此处不需要 Caddy。
+
+# ── 场景三：自签证书（Caddy 内部 CA）—— 现状有限制，先看文档 ─────────
+# 下面这段能让 Caddy 用自签 CA 签发证书，但当前客户端（App 与 CLI）
+# 还不支持证书指纹固定（pinning）/自定义 CA，Android 上装用户 CA
+# 应用默认也不信任，所以现在这条路走不通端到端，写在这里仅作记录。
+# 无域名时请优先用场景二。细节见 docs/deploy.md。
+#
+# relay.local {
+# 	tls internal
+# 	reverse_proxy 127.0.0.1:8080
+# }

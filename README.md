@@ -47,6 +47,32 @@ relaydrop/
 3. 领任务看 [`prompts/`](prompts/)：`00-coordinator.md` 是协调者手册，
    `T01`–`T12` 是各任务提示词，含文件所有权与验收标准。
 
+## 部署
+
+服务端是 Go 单二进制（自带 SQLite，不依赖外部服务），
+两种部署方式任选，完整步骤、HTTPS 场景、备份恢复见
+[`docs/deploy.md`](docs/deploy.md)，出问题查 [`docs/faq.md`](docs/faq.md)。
+
+**Docker Compose**（数据存在卷里，删容器不丢）：
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml run --rm relaydrop user add lin
+curl http://127.0.0.1:8080/api/v1/server-info   # 有 JSON 返回即部署成功
+```
+
+**单二进制 + systemd**：`cd server && go build -o relaydrop-server ./cmd/relaydrop-server`，
+把二进制装到 `/usr/local/bin/`、`deploy/relaydrop.service` 装到
+`/etc/systemd/system/`，建专用用户后 `systemctl enable --now relaydrop`，
+再 `relaydrop-server user add <账号>` 建号（细节见部署文档）。
+
+服务端只讲明文 HTTP，加密靠部署方式：有域名用 Caddy 反代自动证书
+（示例 `deploy/Caddyfile.example`）；没域名走 Tailscale
+（客户端填 `http://100.x.y.z:8080`，流量在隧道内加密）或可信局域网；
+自签证书因客户端尚不支持指纹固定暂时走不通。**明文端口不要直接
+暴露在公网上。** 配置（监听地址、配额、保留天数等）全走环境变量，
+表格见部署文档「配置项」。
+
 ## 本地验证（骨架阶段）
 
 ```bash

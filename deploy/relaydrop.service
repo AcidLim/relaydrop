@@ -1,0 +1,40 @@
+# RelayDrop 服务端 systemd 单元（非 Docker 部署）。
+# 安装步骤见 docs/deploy.md「方式二：单二进制 + systemd」。
+# 二进制路径约定 /usr/local/bin/relaydrop-server，
+# 配置文件 /etc/relaydrop/relaydrop.env（示例见 deploy/relaydrop.env.example）。
+
+[Unit]
+Description=RelayDrop server (self-hosted multi-device file transfer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 专用系统用户运行，不用 root。创建方法见部署文档。
+User=relaydrop
+Group=relaydrop
+# systemd 自动创建并 chown /var/lib/relaydrop（SQLite + 暂存文件都在里面）。
+StateDirectory=relaydrop
+StateDirectoryMode=0700
+Environment=RELAYDROP_DATA_DIR=/var/lib/relaydrop
+# 可选配置（监听地址、配额等）放这个文件；文件不存在也不报错（- 前缀）。
+EnvironmentFile=-/etc/relaydrop/relaydrop.env
+ExecStart=/usr/local/bin/relaydrop-server serve
+# 崩溃/被杀后自动拉起；正常 stop 不重启。
+Restart=on-failure
+RestartSec=5s
+# 服务端收到 SIGTERM 会优雅停机（最多等 10 秒），给足时间。
+TimeoutStopSec=15s
+
+# 基础加固：服务只需要读写自己的数据目录和监听一个端口。
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/relaydrop
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

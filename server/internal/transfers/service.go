@@ -242,7 +242,7 @@ func (s *Service) Create(ctx context.Context, p Principal, in CreateInput) (*Tra
 // （protocol §6.2：同账号第三方也返回 404）。
 func (s *Service) getForParty(ctx context.Context, p Principal, id string) (*store.TransferRecord, error) {
 	tr, err := s.store.GetTransfer(ctx, id)
-	if errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, store.ErrTransferNotFound) {
 		return nil, errTransferNotFound()
 	}
 	if err != nil {

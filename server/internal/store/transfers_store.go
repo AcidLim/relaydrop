@@ -18,8 +18,8 @@ import (
 // ErrQuotaExceeded 表示创建传输时预留后将超过账号配额。
 var ErrQuotaExceeded = errors.New("store: quota exceeded")
 
-// ErrNotFound 表示记录不存在。
-var ErrNotFound = errors.New("store: not found")
+// ErrTransferNotFound 表示记录不存在。
+var ErrTransferNotFound = errors.New("store: not found")
 
 // TransferRecord 是 transfers 表一行。
 type TransferRecord struct {
@@ -121,16 +121,16 @@ func fmtTime(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05Z")
 }
 
-func parseTime(s string) time.Time {
+func parseTransferTime(s string) time.Time {
 	t, _ := time.Parse("2006-01-02T15:04:05Z", s)
 	return t
 }
 
-func parseTimePtr(ns sql.NullString) *time.Time {
+func parseTransferTimePtr(ns sql.NullString) *time.Time {
 	if !ns.Valid {
 		return nil
 	}
-	t := parseTime(ns.String)
+	t := parseTransferTime(ns.String)
 	return &t
 }
 
@@ -202,10 +202,10 @@ func scanTransfer(row interface{ Scan(...any) error }) (*TransferRecord, error) 
 	if message.Valid {
 		tr.Message = &message.String
 	}
-	tr.CreatedAt = parseTime(createdAt)
-	tr.ExpiresAt = parseTime(expiresAt)
-	tr.ReadyAt = parseTimePtr(readyAt)
-	tr.FinishedAt = parseTimePtr(finishedAt)
+	tr.CreatedAt = parseTransferTime(createdAt)
+	tr.ExpiresAt = parseTransferTime(expiresAt)
+	tr.ReadyAt = parseTransferTimePtr(readyAt)
+	tr.FinishedAt = parseTransferTimePtr(finishedAt)
 	return &tr, nil
 }
 
@@ -230,7 +230,7 @@ func (s *TransferStore) loadFiles(ctx context.Context, tr *TransferRecord) error
 		if mime.Valid {
 			f.Mime = &mime.String
 		}
-		f.CreatedAt = parseTime(createdAt)
+		f.CreatedAt = parseTransferTime(createdAt)
 		if f.ReceivedChunks == nil {
 			f.ReceivedChunks = []byte{}
 		}
@@ -239,12 +239,12 @@ func (s *TransferStore) loadFiles(ctx context.Context, tr *TransferRecord) error
 	return rows.Err()
 }
 
-// GetTransfer 按 ID 取传输（含文件行）；不存在返回 ErrNotFound。
+// GetTransfer 按 ID 取传输（含文件行）；不存在返回 ErrTransferNotFound。
 func (s *TransferStore) GetTransfer(ctx context.Context, id string) (*TransferRecord, error) {
 	tr, err := scanTransfer(s.db.QueryRowContext(ctx,
 		`SELECT `+transferCols+` FROM transfers WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, ErrTransferNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: get transfer: %w", err)

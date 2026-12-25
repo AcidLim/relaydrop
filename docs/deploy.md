@@ -206,13 +206,19 @@ sudo tailscale serve --bg http://127.0.0.1:8080
 | `RELAYDROP_DB_PATH` | `<数据目录>/relaydrop.db` | 数据库文件路径，一般不用改 |
 | `RELAYDROP_STAGING_DIR` | `<数据目录>/staging` | 暂存文件目录，一般不用改 |
 | `RELAYDROP_SERVER_NAME` | `RelayDrop` | 客户端绑定时看到的服务器名 |
-| `RELAYDROP_TRUST_PROXY` | 关 | 设 `1` 表示在可信反代后，限流取 `X-Forwarded-For`。直连部署不要开 |
+| `RELAYDROP_TRUST_PROXY` | 关 | 设 `1` 表示在可信反代后，限流取 `X-Forwarded-For` 最右侧 IP。**开启时直连端口必须不可达**（只监听 127.0.0.1 或内网），否则伪造头可绕过单 IP 限流；全局上限与并发信号量仍兜底。直连部署不要开 |
+| `RELAYDROP_BIND_MAX_CONCURRENT` | `2` | 同时进行的绑定密码校验上限，超出立即 429 |
+| `RELAYDROP_BIND_RATE_PER_IP` | `20` | 单 IP 每分钟绑定尝试上限 |
+| `RELAYDROP_BIND_RATE_GLOBAL` | `60` | 全局每分钟绑定尝试上限 |
 | `RELAYDROP_MAX_FILE_SIZE` | `2147483648`（2 GiB） | 单个文件上限 |
 | `RELAYDROP_MAX_TRANSFER_SIZE` | `4294967296`（4 GiB） | 单次传输总大小上限 |
 | `RELAYDROP_MAX_FILES_PER_TRANSFER` | `100` | 单次传输文件个数上限 |
 | `RELAYDROP_STORAGE_QUOTA` | `10737418240`（10 GiB） | 每账号暂存配额（未送达文件占的空间） |
-| `RELAYDROP_RETENTION_DAYS` | `7` | 待接收文件保留天数，过期自动删 |
-| `RELAYDROP_UPLOAD_TIMEOUT_HOURS` | `24` | 上传未完成超过此时长自动取消 |
+| `RELAYDROP_RETENTION` | `168h` | 待接收文件保留时长（如 `168h`、`7d`），优先于 `RELAYDROP_RETENTION_DAYS`；非法值启动报错、不回退 |
+| `RELAYDROP_RETENTION_DAYS` | `7` | 旧变量：保留天数（未设 `RELAYDROP_RETENTION` 时生效） |
+| `RELAYDROP_CLEANUP_INTERVAL` | `1h` | 后台清理间隔；启动时先跑一轮 |
+| `RELAYDROP_UPLOAD_TIMEOUT` | `24h` | 上传超时时长，优先于 `RELAYDROP_UPLOAD_TIMEOUT_HOURS`；非法值启动报错、不回退 |
+| `RELAYDROP_UPLOAD_TIMEOUT_HOURS` | `24` | 旧变量：上传超时小时数（未设 `RELAYDROP_UPLOAD_TIMEOUT` 时生效） |
 | `RELAYDROP_DEFAULT_CHUNK_SIZE` | `4194304`（4 MiB） | 分块大小，一般不用改 |
 | `RELAYDROP_MIN_CHUNK_SIZE` | `262144`（256 KiB） | 客户端可协商的最小分块 |
 | `RELAYDROP_MAX_CHUNK_SIZE` | `16777216`（16 MiB） | 客户端可协商的最大分块 |
@@ -306,3 +312,5 @@ sudo systemctl restart relaydrop
 4. 第一台设备绑定成功，能看到设备列表；两台设备互发一个小文件，
    接收端能下载且内容无误，服务器暂存随之清理。
 5. 备份做过一次并知道恢复命令在哪（就是本页上一节）。
+
+过期判定以服务端系统时钟为准，请确保服务器开启 NTP 时间同步；时钟回拨会推迟过期，时钟快进会提前过期。

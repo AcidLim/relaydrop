@@ -84,3 +84,77 @@ func (l *RateLimiter) pruneLocked(key string, now time.Time) []time.Time {
 	l.failures[key] = kept
 	return kept
 }
+
+// AttemptLimiter 是绑定尝试速率限流（F-01）：按单 IP 与全局两个
+// 维度统计每分钟尝试次数，尝试即计数（不等校验失败），与
+// RateLimiter 的连续失败熔断叠加。窗口为滑动窗口。
+type AttemptLimiter struct {
+	mu     sync.Mutex
+	perIP  int
+	global int
+	window time.Duration
+	now    func() time.Time
+	byIP   map[string][]time.Time
+	all    []time.Time
+}
+
+// NewAttemptLimiter 创建尝试限流器。perIP/global<=0 时取默认值
+// 20/60，window<=0 时取 1 分钟。
+func NewAttemptLimiter(perIP, global int, window time.Duration) *AttemptLimiter {
+	if perIP <= 0 {
+		perIP = 20
+	}
+	if global <= 0 {
+		global = 60
+	}
+	if window <= 0 {
+		window = time.Minute
+	}
+	return &AttemptLimiter{
+		perIP: perIP, global: global, window: window,
+		now: time.Now, byIP: make(map[string][]time.Time),
+	}
+}
+
+// Allow 记录一次尝试并判断是否放行。被限流时不计数（避免窗口被
+// 拒绝请求无限延长），返回建议等待时长（窗口剩余，至少 1 秒由
+// 调用方取整保证）。
+func (l *AttemptLimiter) Allow(ip string) (retryAfter time.Duration, limited bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	cutoff := now.Add(-l.window)
+	l.all = pruneTimes(l.all, cutoff)
+	l.byIP[ip] = pruneTimes(l.byIP[ip], cutoff)
+	if len(l.byIP[ip]) == 0 {
+		delete(l.byIP, ip)
+	}
+	if len(l.byIP[ip]) >= l.perIP {
+		return l.byIP[ip][0].Add(l.window).Sub(now), true
+	}
+	if len(l.all) >= l.global {
+		return l.all[0].Add(l.window).Sub(now), true
+	}
+	l.byIP[ip] = append(l.byIP[ip], now)
+	l.all = append(l.all, now)
+	if len(l.byIP) > 10000 {
+		for k := range l.byIP {
+			if kept := pruneTimes(l.byIP[k], cutoff); len(kept) == 0 {
+				delete(l.byIP, k)
+			} else {
+				l.byIP[k] = kept
+			}
+		}
+	}
+	return 0, false
+}
+
+func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {
+	kept := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}

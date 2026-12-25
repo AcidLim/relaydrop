@@ -28,20 +28,16 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 		return result, err
 	}
 	for _, tr := range expired {
-		to := StatusExpired
-		if tr.Status == StatusUploading {
-			to = StatusCancelled
-		}
 		unlock := s.lockTransfer(tr.ID)
-		ok, err := s.store.Transition(ctx, tr.ID,
-			[]string{StatusUploading, StatusReady, StatusAccepted}, to, nil, nil, &now)
+		// 与惰性过期同一条条件更新路径：只有赢家删暂存/推事件，
+		// 与请求路径并发时不重复处理（F-02）。
+		ok, err := s.expireIfDueLocked(ctx, tr)
 		if err != nil {
 			unlock()
 			return result, err
 		}
 		if ok {
-			s.deleteStaging(ctx, tr)
-			if to == StatusCancelled {
+			if tr.Status == StatusCancelled {
 				result.UploadsCancelled++
 			} else {
 				result.TransfersExpired++
@@ -50,7 +46,10 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 		unlock()
 	}
 
-	// 孤儿回收：磁盘上存在但不属于任何未完成传输的 key。
+	// 孤儿回收：磁盘上存在但不属于任何未完成传输、且修改时间
+	// 超出上传超时的 key（F-02）。年龄门槛避免误删 chunk 上传
+	// 与惰性取消竞态中刚落盘、DB 尚未对齐的文件；终态残留与
+	// 删文件失败的孤儿在超过门槛后被兜底删除。
 	active, err := s.store.ActiveStorageKeys(ctx)
 	if err != nil {
 		return result, err
@@ -59,14 +58,24 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 	if err != nil {
 		return result, err
 	}
+	orphanCutoff := now.Add(-s.cfg.UploadTimeout)
 	for _, key := range onDisk {
-		if !active[key] {
-			if err := s.storage.Delete(ctx, key); err != nil {
-				s.logger.Error("delete orphan failed", "err", err)
-				continue
-			}
-			result.OrphansRemoved++
+		if active[key] {
+			continue
 		}
+		mod, err := s.storage.ModTime(ctx, key)
+		if err != nil {
+			s.logger.Error("stat orphan failed", "err", err)
+			continue
+		}
+		if mod.After(orphanCutoff) {
+			continue
+		}
+		if err := s.storage.Delete(ctx, key); err != nil {
+			s.logger.Error("delete orphan failed", "err", err)
+			continue
+		}
+		result.OrphansRemoved++
 	}
 	if n, err := s.storage.SweepTemp(ctx, time.Hour); err == nil {
 		result.TempRemoved = n
@@ -74,11 +83,15 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 	return result, nil
 }
 
-// RunCleanupLoop 周期性执行 Cleanup，直到 ctx 取消。装配层以
+// RunCleanupLoop 先立即执行一轮 Cleanup（处理停机期间到期
+// 数据，F-02），再周期性执行，直到 ctx 取消。装配层以
 // goroutine 启动；interval <= 0 时用 cfg.CleanupInterval。
 func (s *Service) RunCleanupLoop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = s.cfg.CleanupInterval
+	}
+	if _, err := s.Cleanup(ctx); err != nil && ctx.Err() == nil {
+		s.logger.Error("startup cleanup failed", "err", err)
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

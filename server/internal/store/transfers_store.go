@@ -561,3 +561,38 @@ func (s *TransferStore) TransfersInvolvingDevice(ctx context.Context, deviceID s
 	}
 	return items, nil
 }
+
+// ExpireTransfer 在事务内条件更新到期传输（F-02 惰性过期）：
+// 仅当状态仍在 from 中且 expires_at <= now 时转到 to 并写
+// finished_at。返回受影响行数是否为 1——只有赢家负责后续的
+// 事件推送、暂存删除与配额释放（配额按未完成状态求和，转
+// 终态即自动释放）；并发输家读到终态后直接返回协议错误，
+// 不重复处理。
+func (s *TransferStore) ExpireTransfer(ctx context.Context, id string, from []string, to string, now time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("store: begin expire: %w", err)
+	}
+	defer tx.Rollback()
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(from)), ",")
+	args := []any{to, fmtTime(now), id}
+	for _, st := range from {
+		args = append(args, st)
+	}
+	args = append(args, fmtTime(now))
+	res, err := tx.ExecContext(ctx,
+		`UPDATE transfers SET status = ?, finished_at = ?
+		 WHERE id = ? AND status IN (`+placeholders+`) AND expires_at <= ?`,
+		args...)
+	if err != nil {
+		return false, fmt.Errorf("store: expire transfer: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: expire rows: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("store: commit expire: %w", err)
+	}
+	return n == 1, nil
+}

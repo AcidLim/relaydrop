@@ -39,7 +39,12 @@
 
 ## 发现详情
 
-### F-01（中）绑定接口无并发上限，Argon2 可被未认证并行请求放大
+### F-01（中，已修复）绑定接口无并发上限，Argon2 可被未认证并行请求放大
+
+> 修复状态（2026-12-25）：已按修复建议实现——密码校验并发信号量
+> （`RELAYDROP_BIND_MAX_CONCURRENT` 默认 2）、单 IP/全局尝试速率
+> 限流（尝试即计数）、X-Forwarded-For 取最右侧 IP。24 路并行
+> 用例验证同时校验数不超过上限、超出快速 429。
 
 - **位置**：`server/internal/devices/devices.go` `Bind`；
   `server/internal/auth/ratelimit.go`；`server/internal/auth/password.go`
@@ -67,7 +72,13 @@
   （否则伪造 `X-Forwarded-For` 绕过 IP 维度，文档已警告）。
 - **归属**：T02（auth/devices/httpapi）。
 
-### F-02（中）过期靠每小时清理、无惰性拦截、保留期粒度为天
+### F-02（中，已修复）过期靠每小时清理、无惰性拦截、保留期粒度为天
+
+> 修复状态（2026-12-25）：已实现惰性过期检查（事务条件更新、
+> 只有赢家删暂存/推事件）、启动首轮清理、时长配置
+> （`RELAYDROP_RETENTION`/`RELAYDROP_CLEANUP_INTERVAL`/
+> `RELAYDROP_UPLOAD_TIMEOUT`）、孤儿年龄门槛回收。e2e expiry
+> 两项已改真断言，`--strict-expiry` 131 PASS / 0 FAIL / 0 SKIP。
 
 - **位置**：`server/cmd/relaydrop-server/main.go`（清理间隔
   硬编码 1 小时、`RELAYDROP_RETENTION_DAYS` 整数天、

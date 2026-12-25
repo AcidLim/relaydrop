@@ -51,7 +51,9 @@ type Config struct {
 	ServerVersion string // 默认 "0.1.0"
 	Limits        Limits // 零值取 DefaultLimits
 	// TrustProxy 为 true 时从 X-Forwarded-For 取客户端 IP（限流用）。
-	// 只在确实位于可信反代（Caddy 等）之后时开启，否则可被伪造绕过限流。
+	// 只在确实位于可信反代（Caddy 等）之后时开启：反代必须覆盖或
+	// 追加该头，且直连端口必须不可达，否则可被伪造绕过单 IP
+	// 限流（全局上限与并发信号量仍兜底，见 F-01）。
 	TrustProxy bool
 }
 
@@ -186,15 +188,18 @@ func decodeJSON(r *http.Request, v any) error {
 	return nil
 }
 
-// clientIP 取客户端 IP（限流 key 用）。默认只信 RemoteAddr；
-// TrustProxy 时取 X-Forwarded-For 第一个地址。
+// clientIP 取客户端 IP（限流 key 用）。默认只信 RemoteAddr。
+// TrustProxy 时取 X-Forwarded-For 中最右侧的合法 IP：约定可信
+// 反代覆盖或追加该头，最右侧是反代实际看到的来源，客户端自带
+// 的伪造值在左侧不会被采用（F-01）。开启 TrustProxy 时直连
+// 端口必须不可达，否则伪造头仍可绕过单 IP 限流。
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			if first, _, ok := strings.Cut(xff, ","); ok {
-				return strings.TrimSpace(first)
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if ip := net.ParseIP(strings.TrimSpace(parts[i])); ip != nil {
+				return ip.String()
 			}
-			return strings.TrimSpace(xff)
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

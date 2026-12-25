@@ -3,7 +3,9 @@ package devices
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,5 +219,123 @@ func TestCreateUserValidation(t *testing.T) {
 	}
 	if _, err := svc.CreateUser(ctx, "lin", "password-123"); !errors.Is(err, store.ErrUsernameTaken) {
 		t.Fatalf("duplicate username err = %v", err)
+	}
+}
+
+// TestBindConcurrentLimit 是 F-01 并发验收：24 路不同用户名并行
+// 错误绑定，同时密码校验数不超过上限，超出快速 429。
+func TestBindConcurrentLimit(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc, err := NewService(st, Config{
+		PasswordParams:    fastParams,
+		BindMaxConcurrent: 2,
+		BindRatePerIP:     1000,
+		BindRateGlobal:    1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 注入慢校验并统计并发峰值（dummy 哈希路径同样经过）。
+	var mu sync.Mutex
+	cur, peak := 0, 0
+	svc.verifyPassword = func(password, encoded string) (bool, error) {
+		mu.Lock()
+		cur++
+		if cur > peak {
+			peak = cur
+		}
+		mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		cur--
+		mu.Unlock()
+		return false, nil
+	}
+	ctx := context.Background()
+	const n = 24
+	errs := make([]error, n)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = svc.Bind(ctx, "9.9.9.9",
+				fmt.Sprintf("ghost-%d", i), "wrong-password",
+				BindInput{Name: "x", Platform: "cli"})
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	limited, invalid := 0, 0
+	for _, err := range errs {
+		var rl *RateLimitedError
+		switch {
+		case errors.As(err, &rl):
+			if rl.RetryAfter <= 0 {
+				t.Fatalf("429 without Retry-After: %v", err)
+			}
+			limited++
+		case errors.Is(err, ErrInvalidCredentials):
+			invalid++
+		default:
+			t.Fatalf("unexpected err: %v", err)
+		}
+	}
+	if peak > 2 {
+		t.Fatalf("concurrent verifies peak = %d, want <= 2", peak)
+	}
+	if invalid != 2 || limited != n-2 {
+		t.Fatalf("invalid=%d limited=%d, want 2/%d", invalid, limited, n-2)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("24 parallel binds took %s, want well under 21.1s", elapsed)
+	}
+	t.Logf("24 parallel binds: peak=%d invalid=%d limited=%d elapsed=%s",
+		peak, invalid, limited, elapsed)
+}
+
+// TestBindAttemptRateLimit 是 F-01 速率验收：尝试即计数，
+// 单 IP 与全局上限分别生效。
+func TestBindAttemptRateLimit(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc, err := NewService(st, Config{
+		PasswordParams: fastParams,
+		BindRatePerIP:  3,
+		BindRateGlobal: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	_, _ = svc.CreateUser(ctx, "lin", "password-123")
+	// 同 IP 3 次尝试（成败都计数）后第 4 次被速率限流。
+	for i := 0; i < 3; i++ {
+		_, _ = svc.Bind(ctx, "1.1.1.1", "lin", "wrong-password",
+			BindInput{Name: "x", Platform: "cli"})
+	}
+	_, err = svc.Bind(ctx, "1.1.1.1", "lin", "password-123",
+		BindInput{Name: "x", Platform: "cli"})
+	var rl *RateLimitedError
+	if !errors.As(err, &rl) || rl.RetryAfter <= 0 {
+		t.Fatalf("per-IP limit: err = %v", err)
+	}
+	// 换 IP 还能尝试 2 次（全局共 5 次），第 6 次全局限流。
+	for i := 0; i < 2; i++ {
+		_, _ = svc.Bind(ctx, "2.2.2.2", "lin", "wrong-password",
+			BindInput{Name: "x", Platform: "cli"})
+	}
+	_, err = svc.Bind(ctx, "3.3.3.3", "lin", "password-123",
+		BindInput{Name: "x", Platform: "cli"})
+	if !errors.As(err, &rl) {
+		t.Fatalf("global limit: err = %v", err)
 	}
 }

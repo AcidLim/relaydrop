@@ -66,6 +66,9 @@ LIMIT_ENV = {
     "RELAYDROP_MAX_CHUNK_SIZE": str(1 << 20),
     "RELAYDROP_RETENTION_DAYS": "1",
     "RELAYDROP_UPLOAD_TIMEOUT_HOURS": "1",
+    # e2e 同一 IP 绑定次数多，放宽 F-01 速率上限（并发信号量保持默认）。
+    "RELAYDROP_BIND_RATE_PER_IP": "1000",
+    "RELAYDROP_BIND_RATE_GLOBAL": "1000",
 }
 CHUNK = 256 << 10
 
@@ -888,38 +891,18 @@ def section_expiry(ctx: Ctx) -> None:
     rec.check("expiry: expires_at = ready_at + 保留期（1 天配置）",
               abs(delta - 86400) <= 2, f"delta={delta}s")
 
-    # 把 expires_at 改到过去模拟到期。当前实现清理每小时一轮、启动不
-    # 先跑、保留期最小 1 天，短时间内观察不到 expired 转换（F-02）。
+    # 把 expires_at 改到过去模拟到期。F-02 惰性过期：读详情即转
+    # expired 并清理暂存，随后 accept 被拦截 409。两项均为真断言。
     with sqlite3.connect(ctx.db_path, timeout=10) as db:
         db.execute("UPDATE transfers SET expires_at='2000-01-01T00:00:00Z' WHERE id=?",
                    (tid,))
         db.commit()
-    time.sleep(2)
     status, _, _, tr = ctx.get_transfer("A", tid)
-    if tr["status"] == "expired":
-        rec.check("expiry: 到期后转 expired 且暂存清理",
-                  ctx.staging_files() == [], f"status={tr['status']}")
-        return
-    msg = ("保留期最小 1 天、清理固定每小时且启动不先跑，"
-           "e2e 时限内无法观察 expired 转换（见 security-review F-02）")
-    if ctx.args.strict_expiry:
-        rec.check("expiry: 到期后转 expired", False, msg)
-    else:
-        rec.skip("expiry: 到期后转 expired", msg)
-    # 到期未清理期间接收方还能否 accept（惰性拦截检查，同样记缺口）。
-    status, _, _, tr = ctx.action("B", tid, "accept")
-    if status == 409:
-        rec.check("expiry: 已过期传输 accept 被拦截 409", True)
-        ctx.action("B", tid, "reject")
-    else:
-        msg2 = f"expires_at 已过但 accept 仍返回 {status}，靠清理任务兜底（F-02）"
-        if ctx.args.strict_expiry:
-            rec.check("expiry: 已过期传输 accept 被拦截", False, msg2)
-        else:
-            rec.skip("expiry: 已过期传输 accept 被拦截", msg2)
-        if status == 200:  # 清理：ack 掉
-            ctx.action("B", tid, "ack")
-
+    rec.check("expiry: 到期后转 expired 且暂存清理",
+              tr["status"] == "expired" and ctx.staging_files() == [],
+              f"status={tr['status']} staging={ctx.staging_files()}")
+    status, _, _, _ = ctx.action("B", tid, "accept")
+    rec.check("expiry: 已过期传输 accept 被拦截 409", status == 409, f"{status}")
 
 def section_unbind(ctx: Ctx) -> None:
     rec = ctx.rec

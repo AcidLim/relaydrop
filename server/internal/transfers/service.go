@@ -29,6 +29,18 @@ type Service struct {
 	// locks 按 transfer ID 串行化同一传输的写操作（块上传/状态转换），
 	// 避免位图与状态竞态。条目不回收：每传输一个小对象，可接受。
 	locks sync.Map // string -> *sync.Mutex
+
+	// onExpired 在惰性过期/清理真正完成状态转换后回调（装配层
+	// 接 WebSocket 推送）；只有条件更新赢家会触发，见 F-02。
+	onExpired func(tr *store.TransferRecord)
+}
+
+// ExpiryEvent 是过期转换完成后的通知载荷。
+type ExpiryEvent struct {
+	TransferID        string
+	Status            string
+	SenderDeviceID    string
+	RecipientDeviceID string
 }
 
 // NewService 创建传输服务。devices 为 nil 时用 store 的默认实现
@@ -49,6 +61,77 @@ func NewService(st *store.TransferStore, stg storage.Storage, devices DeviceDire
 
 // SetClock 注入时钟（测试用假时钟）。
 func (s *Service) SetClock(now func() time.Time) { s.now = now }
+
+// SetExpiryNotifier 注入过期事件回调（装配层接推送；可为 nil）。
+// 回调在事务提交、暂存删除之后调用，参数为已转终态的记录。
+func (s *Service) SetExpiryNotifier(fn func(ExpiryEvent)) {
+	if fn == nil {
+		s.onExpired = nil
+		return
+	}
+	s.onExpired = func(tr *store.TransferRecord) {
+		fn(ExpiryEvent{
+			TransferID:        tr.ID,
+			Status:            tr.Status,
+			SenderDeviceID:    tr.SenderDeviceID,
+			RecipientDeviceID: tr.RecipientDeviceID,
+		})
+	}
+}
+
+// expireIfDueLocked 做惰性过期检查（F-02），调用方须已持有该
+// 传输的锁。已终态或未到期直接返回 false。到期时走事务内
+// 条件更新：只有受影响行数=1 的赢家删除暂存、释放配额（转
+// 终态即自动释放）并推送事件；输家不重复处理，tr 状态保持
+// 原样由调用方按当前状态返回协议错误。删文件失败只记结构化
+// 日志，不阻塞返回，后台孤儿回收兜底。过期判定以服务端
+// 系统时钟为准（s.now）。
+func (s *Service) expireIfDueLocked(ctx context.Context, tr *store.TransferRecord) (bool, error) {
+	if IsTerminal(tr.Status) {
+		return false, nil
+	}
+	now := s.now().UTC()
+	if tr.ExpiresAt.After(now) {
+		return false, nil
+	}
+	to := StatusExpired
+	from := []string{StatusReady, StatusAccepted}
+	if tr.Status == StatusUploading {
+		to = StatusCancelled
+		from = []string{StatusUploading}
+	}
+	ok, err := s.store.ExpireTransfer(ctx, tr.ID, from, to, now)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	tr.Status = to
+	tr.FinishedAt = &now
+	s.deleteStaging(ctx, tr)
+	if s.onExpired != nil {
+		s.onExpired(tr)
+	}
+	return true, nil
+}
+
+// expireIfDue 是 expireIfDueLocked 的带锁版本（读路径用）。
+func (s *Service) expireIfDue(ctx context.Context, tr *store.TransferRecord) (bool, error) {
+	unlock := s.lockTransfer(tr.ID)
+	defer unlock()
+	// 锁内重读，避免用过期快照判定。
+	fresh, err := s.store.GetTransfer(ctx, tr.ID)
+	if err != nil {
+		return false, err
+	}
+	expired, err := s.expireIfDueLocked(ctx, fresh)
+	if err != nil {
+		return false, err
+	}
+	*tr = *fresh
+	return expired, nil
+}
 
 // Config 返回当前限制配置（供 server-info 装配层读取）。
 func (s *Service) Config() Config { return s.cfg }
@@ -309,6 +392,9 @@ func (s *Service) Get(ctx context.Context, p Principal, id string) (*Transfer, e
 	if err != nil {
 		return nil, err
 	}
+	if _, err := s.expireIfDue(ctx, tr); err != nil {
+		return nil, err
+	}
 	return toTransfer(tr), nil
 }
 
@@ -322,7 +408,17 @@ func (s *Service) Inbox(ctx context.Context, p Principal, limit int, cursor stri
 	if err != nil {
 		return nil, err
 	}
-	return toListResult(items, next), nil
+	// 惰性过期（F-02）：到期项转 expired 并从收件箱剔除。
+	kept := items[:0]
+	for _, tr := range items {
+		if _, err := s.expireIfDue(ctx, tr); err != nil {
+			return nil, err
+		}
+		if tr.Status == StatusReady || tr.Status == StatusAccepted {
+			kept = append(kept, tr)
+		}
+	}
+	return toListResult(kept, next), nil
 }
 
 // List 发件/收件记录（protocol §6.2）。
@@ -340,6 +436,11 @@ func (s *Service) List(ctx context.Context, p Principal, role, status string, li
 	items, next, err := s.store.ListByDevice(ctx, p.DeviceID, role, status, limit, cur)
 	if err != nil {
 		return nil, err
+	}
+	for _, tr := range items {
+		if _, err := s.expireIfDue(ctx, tr); err != nil {
+			return nil, err
+		}
 	}
 	return toListResult(items, next), nil
 }
@@ -387,6 +488,9 @@ func (s *Service) UploadChunk(ctx context.Context, p Principal, transferID, file
 	f := findFile(tr, fileID)
 	if f == nil {
 		return nil, errFileNotFound()
+	}
+	if _, err := s.expireIfDueLocked(ctx, tr); err != nil {
+		return nil, err
 	}
 	if tr.Status != StatusUploading {
 		return nil, errInvalidState()
@@ -482,6 +586,9 @@ func (s *Service) completeLocked(ctx context.Context, p Principal, transferID st
 	if tr.SenderDeviceID != p.DeviceID {
 		return nil, errTransferNotFound()
 	}
+	if _, err := s.expireIfDueLocked(ctx, tr); err != nil {
+		return nil, err
+	}
 	switch tr.Status {
 	case StatusReady, StatusAccepted:
 		return toTransfer(tr), nil
@@ -568,6 +675,9 @@ func (s *Service) transitionLocked(ctx context.Context, p Principal, transferID,
 	if role == "recipient" && tr.RecipientDeviceID != p.DeviceID {
 		return nil, errTransferNotFound()
 	}
+	if _, err := s.expireIfDueLocked(ctx, tr); err != nil {
+		return nil, err
+	}
 	if tr.Status == to {
 		return toTransfer(tr), nil // 幂等：已在目标状态
 	}
@@ -624,6 +734,8 @@ func (s *Service) Ack(ctx context.Context, p Principal, transferID string) (*Tra
 // 调用方负责关闭返回的 reader。Range 处理在 httpapi 层。
 func (s *Service) Download(ctx context.Context, p Principal, transferID, fileID string) (
 	file File, content io.ReadSeekCloser, err error) {
+	unlock := s.lockTransfer(transferID)
+	defer unlock()
 	tr, err := s.getForParty(ctx, p, transferID)
 	if err != nil {
 		return File{}, nil, err
@@ -634,6 +746,9 @@ func (s *Service) Download(ctx context.Context, p Principal, transferID, fileID 
 	f := findFile(tr, fileID)
 	if f == nil {
 		return File{}, nil, errFileNotFound()
+	}
+	if _, err := s.expireIfDueLocked(ctx, tr); err != nil {
+		return File{}, nil, err
 	}
 	if tr.Status != StatusAccepted {
 		return File{}, nil, errInvalidState()

@@ -258,3 +258,20 @@ func TestProtocolVersionHeader(t *testing.T) {
 		t.Fatalf("protocol 1.5 status %d", resp2.StatusCode)
 	}
 }
+
+func TestClientIPTrustProxy(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/bind", nil)
+	req.RemoteAddr = "10.0.0.1:1234"
+	// 客户端伪造左侧值，反代追加真实来源在最右侧：取最右侧。
+	req.Header.Set("X-Forwarded-For", "1.1.1.1, 2.2.2.2")
+	if got := clientIP(req, true); got != "2.2.2.2" {
+		t.Fatalf("trustProxy XFF = %s, want 2.2.2.2", got)
+	}
+	if got := clientIP(req, false); got != "10.0.0.1" {
+		t.Fatalf("no trustProxy = %s, want RemoteAddr", got)
+	}
+	req.Header.Set("X-Forwarded-For", "garbage, also-bad")
+	if got := clientIP(req, true); got != "10.0.0.1" {
+		t.Fatalf("invalid XFF fallback = %s, want RemoteAddr", got)
+	}
+}

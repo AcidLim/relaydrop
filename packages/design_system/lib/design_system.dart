@@ -1,4 +1,12 @@
-/// 设计令牌（颜色/字体/间距）与通用组件。Flutter 包，由 T04 实现。
+/// 设计系统：令牌（颜色/字体/间距/圆角，深浅色）与通用组件。
 ///
-/// T01 仅占位，公共 API 由对应任务按 AGENT.md 与 docs/protocol.md 实现。
+/// 组件只接收原始字段，不依赖协议模型；布局自适应在 features 层。
 library;
+
+export 'src/device_card.dart';
+export 'src/empty_state.dart';
+export 'src/primary_button.dart';
+export 'src/theme.dart';
+export 'src/tokens.dart';
+export 'src/transfer_progress.dart';
+export 'src/warning_banner.dart';

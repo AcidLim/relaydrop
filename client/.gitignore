@@ -1,0 +1,23 @@
+# Flutter 构建产物（根 .gitignore 已覆盖一部分，这里补齐 client 专属项）
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+coverage/
+
+# 平台构建产物
+android/.gradle/
+android/app/debug/
+android/app/profile/
+android/app/release/
+android/local.properties
+linux/flutter/ephemeral/
+
+# 编辑器与系统
+.idea/
+.vscode/
+*.iml
+.DS_Store

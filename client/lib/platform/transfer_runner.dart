@@ -50,6 +50,19 @@ final class DownloadOutcome {
 
 typedef TransferProgressCallback = void Function(TransferProgress progress);
 
+/// 本地错误（文件读不到、参数问题、isolate 内部异常等），
+/// 不是网络问题。旧代码把 isolate 里一切未知错误都误报成
+/// 「连不上服务器」，真机排查时完全看不出真实原因；
+/// 现在保留原始类型与文案透传到 UI。
+final class LocalTransferException implements Exception {
+  const LocalTransferException(this.detail);
+
+  final String detail;
+
+  @override
+  String toString() => 'LocalTransferException: $detail';
+}
+
 abstract interface class TransferRunner {
   /// 发送 [files] 到 [recipientDeviceId]。[resumeTransferId] 非 null
   /// 时续传一笔已创建的 uploading 传输（files 必须与创建时同序同大小）。
@@ -573,6 +586,10 @@ Object _errorFromEvent(Map<String, Object?> event) {
   if (errorCode == 'RelayDropTransportException') {
     return protocol.RelayDropTransportException(errorMessage);
   }
+  if (errorCode == 'ResumeStaleException') {
+    final match = RegExp(r'status=(\w+)').firstMatch(errorMessage);
+    return ResumeStaleException(match?.group(1) ?? 'unknown');
+  }
   final code = protocol.RelayDropErrorCode.fromWire(errorCode);
   if (code != protocol.RelayDropErrorCode.unknown) {
     return protocol.RelayDropApiException(
@@ -586,7 +603,11 @@ Object _errorFromEvent(Map<String, Object?> event) {
       },
     );
   }
-  return protocol.RelayDropTransportException(errorMessage);
+  // 未知错误多为本地问题（文件/参数/isolate 内部），
+  // 不再误报传输层；保留原始类型与文案供 UI 展示排查。
+  return LocalTransferException(
+    errorCode.isEmpty ? errorMessage : '$errorCode: $errorMessage',
+  );
 }
 
 // ---------------------------------------------------------------------------

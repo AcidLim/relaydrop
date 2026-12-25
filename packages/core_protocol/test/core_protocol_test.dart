@@ -555,7 +555,7 @@ void main() {
       expect(calls, 2);
     });
 
-    test('GET 两次都失败才抛传输异常', () async {
+    test('GET 三次都失败才抛传输异常（拨号窗口持续数秒）', () async {
       var calls = 0;
       final client = RelayDropClient(
         baseUri: Uri.parse('http://100.86.235.72:8080'),
@@ -569,7 +569,54 @@ void main() {
         client.listDevices(),
         throwsA(isA<RelayDropTransportException>()),
       );
-      expect(calls, 2);
+      expect(calls, 3);
+    });
+
+    test('GET 前两次拨号失败、第三次成功', () async {
+      var calls = 0;
+      final client = RelayDropClient(
+        baseUri: Uri.parse('http://100.86.235.72:8080'),
+        deviceToken: 't',
+        httpClient: MockClient((request) async {
+          calls++;
+          if (calls < 3) {
+            throw http.ClientException('connection reset', request.url);
+          }
+          return jsonResponse({'items': []}, 200);
+        }),
+      );
+      expect(await client.listDevices(), isEmpty);
+      expect(calls, 3);
+    });
+
+    test('putChunk 幂等：连接被重置后自动重试成功', () async {
+      var calls = 0;
+      final client = RelayDropClient(
+        baseUri: Uri.parse('http://100.86.235.72:8080'),
+        deviceToken: 't',
+        httpClient: MockClient((request) async {
+          calls++;
+          expect(request.method, 'PUT');
+          if (calls < 3) {
+            throw http.ClientException('connection reset', request.url);
+          }
+          return jsonResponse({
+            'file_id': 'f1',
+            'index': 0,
+            'received_chunks': 1,
+            'chunk_count': 1,
+          }, 200);
+        }),
+      );
+      final result = await client.putChunk(
+        transferId: 't1',
+        fileId: 'f1',
+        index: 0,
+        bytes: [1, 2, 3],
+        chunkSha256: 'abc',
+      );
+      expect(result.receivedChunks, 1);
+      expect(calls, 3);
     });
 
     test('第一次成功、第二次复用死连接被重置：自动换新连接成功', () async {

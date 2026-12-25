@@ -1241,7 +1241,9 @@ final class SendNotifier extends Notifier<SendState> {
     final service = ref.read(serviceProvider);
     final taskId = service.newSendTaskId();
     _taskId = taskId;
-    final resumeId = state.resumeTransferId ?? state.transferId;
+    // 只认 resumeTransferId：transferId 在发送成功后仍保留，
+    // 拿它续传会把已结束的传输当成功/失效，第二次发送发不出去。
+    final resumeId = state.resumeTransferId;
     state = state.copyWith(
       sending: true,
       cancelling: false,

@@ -365,21 +365,29 @@ class RelayDropClient {
     required List<int> bytes,
     required String chunkSha256,
   }) async {
-    final request = http.Request(
-      'PUT',
-      _uri(
-        '/transfers/${Uri.encodeComponent(transferId)}'
-        '/files/${Uri.encodeComponent(fileId)}/chunks/$index',
-      ),
-    )
-      ..headers.addAll({
-        ..._headers(),
-        'Content-Type': 'application/octet-stream',
-        'X-Chunk-Sha256': chunkSha256,
-      })
-      ..bodyBytes = bytes;
-    final response = await _sendStreamed(request);
-    final json = await _readJson(response);
+    http.Request buildRequest() => http.Request(
+          'PUT',
+          _uri(
+            '/transfers/${Uri.encodeComponent(transferId)}'
+            '/files/${Uri.encodeComponent(fileId)}/chunks/$index',
+          ),
+        )
+          ..headers.addAll({
+            ..._headers(),
+            'Content-Type': 'application/octet-stream',
+            'X-Chunk-Sha256': chunkSha256,
+          })
+          ..bodyBytes = bytes;
+    // 分块 PUT 幂等（protocol §5.3），引擎会退避重试；这里给
+    // 单次尝试设上限，避免连接黑洞时无限挂住（取消也打不断）。
+    // 16 MiB 上限块在慢上行下也够用。
+    final json = await _withTransportRetry(() async {
+      final response = await _sendStreamed(
+        buildRequest(),
+        timeout: const Duration(minutes: 3),
+      );
+      return _readJson(response);
+    });
     return _decode(() => ChunkUploadResult.fromJson(json));
   }
 
@@ -416,7 +424,12 @@ class RelayDropClient {
     }
     return DownloadResponse(
       statusCode: response.statusCode,
-      body: response.stream,
+      // 流中途断开统一归传输层错误，下载引擎才能断点重试
+      // （底层可能是 SocketException 等非 ClientException）。
+      body: response.stream.handleError((Object e) {
+        if (e is RelayDropTransportException) throw e;
+        throw RelayDropTransportException('download stream failed', cause: e);
+      }),
       headers: response.headers,
       contentLength: response.contentLength,
       contentRange: ContentRange.parse(response.headers['content-range']),
@@ -479,13 +492,20 @@ class RelayDropClient {
     return retryable ? _withTransportRetry(attempt) : attempt();
   }
 
-  /// 幂等请求在传输层失败时重试一次（新连接）。
-  /// 业务错误（ApiException）不重试——服务端已明确拒绝。
+  /// 幂等请求在传输层失败时重试（新连接）：共 3 次尝试，
+  /// 间隔 300ms / 900ms。真机经 FlClash Tailscale 出站时
+  /// 新连接拨号偶发连续失败数秒，立即重试一次常一起失败；
+  /// 拉开间隔才能等拨号窗口恢复。业务错误（ApiException）
+  /// 不重试——服务端已明确拒绝。
   Future<T> _withTransportRetry<T>(Future<T> Function() attempt) async {
-    try {
-      return await attempt();
-    } on RelayDropTransportException {
-      return attempt();
+    const delays = [Duration(milliseconds: 300), Duration(milliseconds: 900)];
+    for (var i = 0;; i++) {
+      try {
+        return await attempt();
+      } on RelayDropTransportException {
+        if (i >= delays.length) rethrow;
+        await Future<void>.delayed(delays[i]);
+      }
     }
   }
 
@@ -511,6 +531,8 @@ class RelayDropClient {
       throw RelayDropTransportException('request timed out', cause: e);
     } on http.ClientException catch (e) {
       throw RelayDropTransportException('network error', cause: e);
+    } on Exception catch (e) {
+      throw RelayDropTransportException('network error', cause: e);
     }
   }
 
@@ -521,7 +543,12 @@ class RelayDropClient {
     final String text;
     try {
       text = await response.stream.bytesToString();
-    } on http.ClientException catch (e) {
+    } on RelayDropApiException {
+      rethrow;
+    } on Exception catch (e) {
+      // 流中途断开的错误类型不止 ClientException（还有
+      // SocketException / HttpException / 非法 UTF-8 的
+      // FormatException），统一归传输层，调用方才能重试。
       throw RelayDropTransportException('failed reading response', cause: e);
     }
     final isSuccess = response.statusCode >= 200 && response.statusCode < 300;

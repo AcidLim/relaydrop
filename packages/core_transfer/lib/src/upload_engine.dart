@@ -106,6 +106,21 @@ List<ChunkRange> planChunks({required int size, required int chunkSize}) {
   ];
 }
 
+/// 续传凭据已失效：服务端传输已进入终态（被拒收/取消/过期/完成），
+/// 不能再补块。调用方应清掉续传凭据、按新发送重新创建，
+/// 而不是把同一笔已结束的传输无限重试（真机 2026-12-25：
+/// 上一笔被对方拒收后点重试，旧代码抛 StateError 并被误报
+/// 「连不上服务器」，永远发不出去）。
+class ResumeStaleException implements Exception {
+  const ResumeStaleException(this.status);
+
+  /// 服务端传输当前状态（wire 名）。
+  final String status;
+
+  @override
+  String toString() => 'ResumeStaleException(status=$status)';
+}
+
 class UploadEngine {
   UploadEngine(
     this._client, {
@@ -240,9 +255,13 @@ class UploadEngine {
       sleeper: _sleeper,
       cancelToken: cancelToken,
       random: _random,
+      // 带幂等键：传输层失败（拨号被重置等）也可安全退避重试，
+      // 服务端按幂等键只落一笔。真机经 FlClash Tailscale 出站
+      // 新连接偶发连续失败，只重试一次不够。
       isRetryable: (error) =>
-          error is protocol.RelayDropApiException &&
-          error.code == protocol.RelayDropErrorCode.rateLimited,
+          error is protocol.RelayDropTransportException ||
+          (error is protocol.RelayDropApiException &&
+              error.code == protocol.RelayDropErrorCode.rateLimited),
     );
     onTransferCreated?.call(transfer);
 
@@ -286,9 +305,7 @@ class UploadEngine {
       );
     }
     if (transfer.status != protocol.TransferStatus.uploading) {
-      throw StateError(
-        'cannot resume transfer in status ${transfer.status.wireName}',
-      );
+      throw ResumeStaleException(transfer.status.wireName);
     }
     _validateFileCorrespondence(transfer, files);
     return _uploadToTransfer(

@@ -353,6 +353,48 @@ final class RelayDropService {
     TransferProgressCallback? onProgress,
     void Function(String transferId)? onTransferCreated,
   }) async {
+    try {
+      return await _sendOnce(
+        taskId: taskId,
+        recipientDeviceId: recipientDeviceId,
+        files: files,
+        message: message,
+        resumeTransferId: resumeTransferId,
+        onProgress: onProgress,
+        onTransferCreated: onTransferCreated,
+      );
+    } catch (error) {
+      // 续传凭据失效（上一笔已被拒收/取消/过期，或服务端已无此
+      // 传输）：清凭据并按新发送重来一次，而不是让用户对着
+      // 一笔已结束的传输无限重试（真机死循环，2026-12-25）。
+      final stale = resumeTransferId != null &&
+          (error is ResumeStaleException ||
+              (error is protocol.RelayDropApiException &&
+                  error.code ==
+                      protocol.RelayDropErrorCode.transferNotFound));
+      if (!stale) rethrow;
+      await _store.clearPendingUpload();
+      return _sendOnce(
+        taskId: taskId,
+        recipientDeviceId: recipientDeviceId,
+        files: files,
+        message: message,
+        resumeTransferId: null,
+        onProgress: onProgress,
+        onTransferCreated: onTransferCreated,
+      );
+    }
+  }
+
+  Future<UploadOutcome> _sendOnce({
+    required String taskId,
+    required String recipientDeviceId,
+    required List<domain.FileSource> files,
+    String? message,
+    String? resumeTransferId,
+    TransferProgressCallback? onProgress,
+    void Function(String transferId)? onTransferCreated,
+  }) async {
     final binding = _binding;
     final token = _deviceToken;
     if (binding == null || token == null) throw StateError('尚未绑定服务器');

@@ -37,6 +37,7 @@ class FakeRelayDropClient extends RelayDropClient {
   Duration putDelay = Duration.zero;
   Object? createError;
   int createRateLimitTimes = 0;
+  int createTransportFailTimes = 0;
   final Map<String, List<Object>> putFailures = {};
   bool completeIncompleteOnce = false;
   void Function()? onBeforeCompleteOnce;
@@ -84,6 +85,10 @@ class FakeRelayDropClient extends RelayDropClient {
         message: 'slow down',
         retryAfter: Duration(milliseconds: 1),
       );
+    }
+    if (createTransportFailTimes > 0) {
+      createTransportFailTimes--;
+      throw const RelayDropTransportException('network error');
     }
     if (createError != null) throw createError!;
     final id = 'transfer-${++_seq}';

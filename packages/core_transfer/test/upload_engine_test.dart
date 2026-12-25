@@ -343,4 +343,45 @@ void main() {
     );
     expect(resumed.resumedBytes, 3);
   });
+
+  test('resumeUpload 对已拒收的传输抛 ResumeStaleException', () async {
+    final bytes = [1, 2, 3];
+    final result = await engine().upload(
+      UploadJob(
+        recipientDeviceId: 'phone',
+        files: [MemoryFileSource(name: 'a.bin', bytes: bytes)],
+      ),
+    );
+    final rejected = protocol.Transfer(
+      id: result.transfer.id,
+      type: result.transfer.type,
+      status: protocol.TransferStatus.rejected,
+      senderDeviceId: result.transfer.senderDeviceId,
+      senderNameSnapshot: result.transfer.senderNameSnapshot,
+      recipientDeviceId: result.transfer.recipientDeviceId,
+      totalSize: result.transfer.totalSize,
+      chunkSize: result.transfer.chunkSize,
+      files: result.transfer.files,
+    );
+    await expectLater(
+      engine().resumeUpload(
+        transfer: rejected,
+        files: [MemoryFileSource(name: 'a.bin', bytes: bytes)],
+      ),
+      throwsA(isA<ResumeStaleException>()),
+    );
+  });
+
+  test('createTransfer 传输层失败退避重试（幂等键不变）', () async {
+    fake.createTransportFailTimes = 2;
+    final result = await engine().upload(
+      UploadJob(
+        recipientDeviceId: 'phone',
+        files: [MemoryFileSource(name: 'a.bin', bytes: [1, 2, 3])],
+      ),
+    );
+    expect(result.transfer.status, protocol.TransferStatus.ready);
+    expect(fake.createCalls, 3);
+    expect(fake.lastIdempotencyKey, isNotNull);
+  });
 }

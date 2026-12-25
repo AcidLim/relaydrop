@@ -14,19 +14,29 @@ dependencies:
   material_ui: ^1.1.0
   # 状态管理（AGENT.md 已定选型）
   flutter_riverpod: ^3.0.0
-  # path 依赖的本地包（不引入 melos）
+  # path 依赖的本地包（不引入 melos）。T07 接真 API 后启用 core_*：
+  # core_protocol 是协议客户端，core_domain 是实体/仓储接口/用例，
+  # core_transfer 是分块上传/下载引擎（跑在独立 isolate，见
+  # lib/platform/transfer_runner.dart）。
+  core_protocol:
+    path: ../packages/core_protocol
+  core_domain:
+    path: ../packages/core_domain
+  core_transfer:
+    path: ../packages/core_transfer
   design_system:
     path: ../packages/design_system
   platform_api:
     path: ../packages/platform_api
-  # core_* 由 T05 并行开发，T07 接真 API 时再启用，避免与 T05 的
-  # 未完成接口耦合：
-  # core_protocol:
-  #   path: ../packages/core_protocol
-  # core_domain:
-  #   path: ../packages/core_domain
-  # core_transfer:
-  #   path: ../packages/core_transfer
+  # T07 新增（唯一新增的第三方包）：官方 path_provider，只用来拿
+  # 平台默认目录（应用支持目录存凭证文件、下载/文档目录落盘接收文件）。
+  # dart:io 在 Android 上没有可靠的应用私有目录来源；文件选择与
+  # 系统安全存储的细化仍留给 T08/T09，届时可评估是否保留本依赖。
+  path_provider: ^2.1.5
+  # 本来就由 core_protocol 传递引入；组装层需要直接引用 http.Client
+  # 类型（测试注入假 HTTP 层、后续定制 TLS/代理），故提升为直接依赖，
+  # 依赖图不新增包。
+  http: ^1.2.0
 
 dev_dependencies:
   flutter_test:

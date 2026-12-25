@@ -37,3 +37,11 @@ String formatExpiry(DateTime expiresAt, {DateTime? now}) {
   }
   return '${diff.inMinutes} 分钟后过期';
 }
+
+/// 本地日期时间展示，如「12月25日 20:45」（入参 UTC，内部转本地）。
+String formatDateTime(DateTime utc) {
+  final local = utc.toLocal();
+  final hh = local.hour.toString().padLeft(2, '0');
+  final mm = local.minute.toString().padLeft(2, '0');
+  return '${local.month}月${local.day}日 $hh:$mm';
+}

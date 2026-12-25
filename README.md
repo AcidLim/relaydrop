@@ -14,16 +14,23 @@
 
 - **服务端 + CLI**（Go 单二进制，自带 SQLite）：账号/设备绑定、
   分块断点续传、离线暂存（默认保留 7 天）、手动接收/拒收、
-  WebSocket 推送、绑定限流等均已实现并通过端到端测试。
+  WebSocket 推送、协议 1.1、绑定并发限流与惰性过期检查
+  （F-01/F-02 安全修复）等均已实现；端到端测试
+  131 PASS / 0 FAIL / 0 SKIP。
+- **Android 客户端**（Flutter）：已完成并合并到 main，包括
+  Android 平台适配（系统分享发送、通知保活、安全存储、
+  接收文件落「下载/RelayDrop」等）、发送修复、发送成功后
+  清空、跟随系统主题色。已在 REDMI K80 Ultra 上真机验证。
 - **Linux 客户端**（Flutter）：已完成，可绑定、收发文件。
-- **Android 客户端**：App 本体已完成；Android 平台适配（系统分享
-  发送、通知保活、安全存储、接收文件落「下载/RelayDrop」等）
-  在 `feat/T08-android-platform` 分支，待真机验收后合并。
-- **真实部署已验证**：Ubuntu 服务器（2 核 2G）上单二进制 +
-  systemd 部署，只监听 Tailscale 地址，手机/电脑经 FlClash
-  内置 Tailscale 出站连接。
+- **真实部署已验证**：服务端部署在 Ubuntu 服务器（2 核 2G），
+  单二进制 + systemd，只走 Tailscale、不暴露公网端口；
+  安全组放行 UDP 41641 后，手机/电脑与服务器 Tailscale 直连。
+  Android 与 Linux 双向发送、拒收、重试均已真机验证成功。
+- **文档齐全**：部署指南、迁移清单、运维手册、FAQ 与
+  安全审查报告都在 `docs/` 下。
 - **尚未验证**：Docker 部署首跑、CI。Docker 配置已备好
   （`deploy/`），但还没在真实环境完整跑过一遍，别当已验证用。
+- **计划中**：Windows 端、release 签名；macOS / iOS 以后再说。
 
 首发平台：Android、Linux；服务端目标部署在普通 Linux 服务器 /
 NAS / Docker（2 核 2G 绰绰有余）。
@@ -36,6 +43,7 @@ relaydrop/
 ├── docs/
 │   ├── protocol.md     # 协议契约：接口、状态机、错误码（实现照此写）
 │   ├── deploy.md       # 部署指南：Docker / systemd、HTTPS 三种场景、配置项
+│   ├── migrate.md      # 服务端迁移清单：换服务器/到期搬家
 │   ├── operations.md   # 服务器运维手册：日常检查、备份升级、故障排查
 │   ├── faq.md          # 常见问题速查
 │   └── security-review.md  # 安全审查报告
@@ -69,7 +77,8 @@ relaydrop/
 
 服务端是 Go 单二进制（自带 SQLite，不依赖外部服务），
 两种部署方式任选，完整步骤、HTTPS 场景、备份恢复见
-[`docs/deploy.md`](docs/deploy.md)，日常运维见
+[`docs/deploy.md`](docs/deploy.md)，换服务器见
+[`docs/migrate.md`](docs/migrate.md)，日常运维见
 [`docs/operations.md`](docs/operations.md)，出问题查
 [`docs/faq.md`](docs/faq.md)。
 

@@ -45,6 +45,8 @@ class SecureKeyValueStore(context: Context) {
                 secretKey(),
                 GCMParameterSpec(GCM_TAG_BITS, iv),
             )
+            // AAD 绑定键名：密文被挪到别的键下也解不开。
+            cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
             String(cipher.doFinal(ciphertext), Charsets.UTF_8)
         } catch (e: Exception) {
             // 密钥失效/密文损坏：清掉坏条目，视为没有存过。
@@ -55,12 +57,15 @@ class SecureKeyValueStore(context: Context) {
 
     @Synchronized
     fun write(key: String, value: String) {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
-        val stored = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
-            Base64.encodeToString(ciphertext, Base64.NO_WRAP)
+        val stored = try {
+            encrypt(key, value)
+        } catch (e: Exception) {
+            // 密钥被系统永久失效（如锁屏凭据变更触发）时，
+            // 删掉旧密钥重试一次；旧密文随之作废，上层按未绑定处理，
+            // 不能让写入从此永远失败。
+            deleteKeyAlias()
+            encrypt(key, value)
+        }
         // commit 而非 apply：绑定成功后进程立刻被杀也不能丢 token。
         check(prefs.edit().putString(prefKey(key), stored).commit()) {
             "secure storage write failed"
@@ -70,6 +75,26 @@ class SecureKeyValueStore(context: Context) {
     @Synchronized
     fun delete(key: String) {
         prefs.edit().remove(prefKey(key)).commit()
+    }
+
+    private fun encrypt(key: String, value: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
+        val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(cipher.iv, Base64.NO_WRAP) + ":" +
+            Base64.encodeToString(ciphertext, Base64.NO_WRAP)
+    }
+
+    private fun deleteKeyAlias() {
+        try {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(KEY_ALIAS)) keyStore.deleteEntry(KEY_ALIAS)
+            // 旧密文全部作废，避免新密钥下解出乱码被当凭证。
+            prefs.edit().clear().commit()
+        } catch (_: Exception) {
+            // 删不掉就让上层拿到原始写入异常，不掩盖。
+        }
     }
 
     private fun prefKey(key: String): String = "v1_$key"

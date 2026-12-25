@@ -27,6 +27,8 @@ import android.os.IBinder
  */
 class TransferForegroundService : Service() {
 
+    private var foregroundStarted: Boolean = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -72,6 +74,16 @@ class TransferForegroundService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15+ dataSync 前台服务累计时长上限到达时系统回调
+     * （API 35）。停掉服务避免被系统强杀记过；传输本身由 Dart
+     * 侧续传凭据/.part 残片恢复，用户下次打开可继续。
+     * 低版本系统不会调用此方法。
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopTransferService()
     }
 
     override fun onDestroy() {
@@ -127,6 +139,29 @@ class TransferForegroundService : Service() {
         @Volatile
         var cancelListener: ((String) -> Unit)? = null
 
-        private var foregroundStarted: Boolean = false
+        /**
+         * 启动/更新/停止服务的统一入口。START 必须走
+         * startForegroundService（Android 12+ 后台启动前台服务
+         * 的合法路径，服务须在约 5 秒内 startForeground）；
+         * UPDATE 时服务必已在跑，普通 startService 即可，
+         * 万一服务已死则忽略更新，不在后台硬拉起。
+         */
+        fun dispatch(context: Context, intent: Intent) {
+            when (intent.action) {
+                ACTION_START -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    } else {
+                        context.startService(intent)
+                    }
+                }
+                ACTION_UPDATE -> {
+                    if (isRunning) context.startService(intent)
+                }
+                ACTION_STOP -> {
+                    if (isRunning) context.startService(intent)
+                }
+            }
+        }
     }
 }

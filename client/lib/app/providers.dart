@@ -11,6 +11,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:core_domain/core_domain.dart';
+import 'package:core_protocol/core_protocol.dart' as protocol;
 import 'package:core_transfer/core_transfer.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -24,6 +25,7 @@ import 'package:platform_api/platform_api.dart' as platform_api show Notifier;
 import '../data/error_messages.dart';
 import '../data/relaydrop_service.dart';
 import '../data/session_store.dart';
+import '../platform/android/android_platform.dart';
 import '../platform/default_platform.dart';
 import '../platform/linux/linux_platform.dart';
 import '../platform/local_files.dart';
@@ -34,13 +36,52 @@ final appNavigatorKey = GlobalKey<NavigatorState>();
 
 // ---- 平台能力注入 ----
 // T09：Linux 用 platform/linux/ 的实现（portal 选文件、
-// Secret Service token、托盘/通知/自启）；其他平台保持 T07
-// 通用实现与无操作降级，T08 再换 Android 实现。
+// Secret Service token、托盘/通知/自启）；
+// T08：Android 用 platform/android/ 的实现（SAF 选文件、
+// 分享 Intent、通知/前台服务、Keystore token、下载发布）；
+// 其他平台保持 T07 通用实现与无操作降级。
 
 bool get _isLinux => Platform.isLinux;
+bool get _isAndroid => Platform.isAndroid;
+
+/// Android 平台枢纽（单例）；非 Android 为 null。
+final androidPlatformProvider = Provider<AndroidPlatform?>((ref) {
+  if (!_isAndroid) return null;
+  final platform = AndroidPlatform();
+  ref.onDispose(() => unawaited(platform.dispose()));
+  return platform;
+});
+
+final androidNotifierProvider = Provider<AndroidNotifier?>((ref) {
+  final platform = ref.watch(androidPlatformProvider);
+  return platform == null ? null : AndroidNotifier(platform);
+});
+
+final androidBackgroundKeeperProvider = Provider<AndroidBackgroundKeeper?>((
+  ref,
+) {
+  final platform = ref.watch(androidPlatformProvider);
+  return platform == null ? null : AndroidBackgroundKeeper(platform);
+});
+
+/// 后台保活（Android 前台服务；其他平台无操作）。
+final backgroundKeeperProvider = Provider<BackgroundKeeper>(
+  (ref) =>
+      ref.watch(androidBackgroundKeeperProvider) ??
+      const UnsupportedBackgroundKeeper(),
+);
+
+final androidDownloadPublisherProvider = Provider<AndroidDownloadPublisher?>((
+  ref,
+) {
+  final platform = ref.watch(androidPlatformProvider);
+  return platform == null ? null : AndroidDownloadPublisher(platform);
+});
 
 final filePickerProvider = Provider<FilePicker>((ref) {
   final fallback = PathEntryFilePicker(appNavigatorKey);
+  final android = ref.watch(androidPlatformProvider);
+  if (android != null) return AndroidFilePicker(android);
   return _isLinux ? LinuxPortalFilePicker(fallback: fallback) : fallback;
 });
 
@@ -55,11 +96,19 @@ final linuxSecureStorageProvider = Provider<LinuxSecureStorage?>(
       : null,
 );
 
-final secureStorageProvider = Provider<SecureStorage>(
-  (ref) =>
-      ref.watch(linuxSecureStorageProvider) ??
-      FileSecureStorage(directoryResolver: defaultSecureStorageDirectory),
-);
+final secureStorageProvider = Provider<SecureStorage>((ref) {
+  final linux = ref.watch(linuxSecureStorageProvider);
+  if (linux != null) return linux;
+  final fileStorage = FileSecureStorage(
+    directoryResolver: defaultSecureStorageDirectory,
+  );
+  final android = ref.watch(androidPlatformProvider);
+  if (android != null) {
+    // Keystore 加密存储；旧文件版凭证首次读取时自动迁移。
+    return AndroidSecureStorage(android, legacyFallback: fileStorage);
+  }
+  return fileStorage;
+});
 
 /// Linux 桌面设置存储（接收目录、关窗到托盘）；非 Linux 为 null。
 final linuxSettingsStoreProvider = Provider<LinuxSettingsStore?>(
@@ -69,6 +118,9 @@ final linuxSettingsStoreProvider = Provider<LinuxSettingsStore?>(
 /// 接收文件目录解析器（测试可覆盖为临时目录）。
 /// Linux 上优先用户在设置里选的目录，否则默认下载目录/RelayDrop。
 final downloadDirectoryProvider = Provider<Future<Directory> Function()>((ref) {
+  // Android：先落应用私有暂存目录做 .part 续传与哈希校验，
+  // 全部成功后发布到用户可见的下载/RelayDrop（见收件箱接线）。
+  if (_isAndroid) return androidStagingDownloadDirectory;
   final store = ref.watch(linuxSettingsStoreProvider);
   if (store == null) return defaultDownloadDirectory;
   return () async {
@@ -109,6 +161,131 @@ final linuxIntegrationProvider = Provider<LinuxDesktopIntegration?>((ref) {
   unawaited(integration.start());
   return integration;
 });
+
+/// Android 集成（分享入口/通知点击/前台通知取消/电池引导）；
+/// 非 Android 为 null。app.dart 监听本 provider 确保启动时接线。
+final androidIntegrationProvider = Provider<AndroidIntegration?>((ref) {
+  final platform = ref.watch(androidPlatformProvider);
+  if (platform == null) return null;
+
+  SharePayload? pendingShare;
+  var permissionAsked = false;
+  var batteryChecked = false;
+
+  void deliverShare(SharePayload payload) {
+    if (payload.files.isEmpty) return;
+    if (ref.read(sessionProvider).value?.isBound != true) {
+      // 未绑定时先存着，绑定成功后自动带入发送页，不丢分享。
+      pendingShare = payload;
+      return;
+    }
+    ref.read(sendProvider.notifier).addFiles(payload.files.cast<FileSource>());
+    ref.read(navIndexProvider.notifier).select(1);
+  }
+
+  late final AndroidIntegration integration;
+
+  Future<void> onBound() async {
+    final pending = pendingShare;
+    if (pending != null) {
+      pendingShare = null;
+      deliverShare(pending);
+    }
+    if (!permissionAsked) {
+      permissionAsked = true;
+      // 绑定后才申请通知权限；被拒只是没通知，功能不受影响。
+      await ref.read(androidNotifierProvider)?.requestPermission();
+    }
+    if (!batteryChecked) {
+      batteryChecked = true;
+      await _maybeShowBatteryGuidance(ref, integration);
+    }
+  }
+
+  integration = AndroidIntegration(
+    platform: platform,
+    shareIntent: AndroidShareIntent(platform),
+    notifier: ref.watch(androidNotifierProvider)!,
+    onShare: deliverShare,
+    onNotificationTap: (payload) => ref
+        .read(navIndexProvider.notifier)
+        .select(navIndexForNotificationPayload(payload)),
+    onTransferCancel: (taskId) {
+      if (taskId.startsWith('download-')) {
+        ref
+            .read(serviceProvider)
+            .cancelDownload(taskId.substring('download-'.length));
+      } else {
+        ref.read(sendProvider.notifier).cancel();
+      }
+    },
+  );
+  ref.listen(sessionProvider, (previous, next) {
+    if (next.value?.isBound == true) unawaited(onBound());
+  });
+  if (ref.read(sessionProvider).value?.isBound == true) {
+    scheduleMicrotask(() => unawaited(onBound()));
+  }
+  ref.onDispose(() => unawaited(integration.dispose()));
+  unawaited(integration.start());
+  return integration;
+});
+
+/// 电池优化白名单引导（只提示一次）：未加白名单时弹说明，
+/// 用户点「去设置」拉起系统申请页；拒绝/关闭都不再打扰，
+/// 设置页仍保留入口可随时去开。
+Future<void> _maybeShowBatteryGuidance(
+  Ref ref,
+  AndroidIntegration integration,
+) async {
+  final storage = ref.read(secureStorageProvider);
+  const flagKey = 'battery_guidance_shown';
+  final bool alreadyShown;
+  try {
+    alreadyShown = await storage.read(flagKey) == '1';
+  } catch (_) {
+    return; // 安全存储暂时不可用时不打扰用户，下次启动再判断。
+  }
+  final ignoring = await integration.isIgnoringBatteryOptimizations();
+  if (!shouldShowBatteryGuidance(
+    isIgnoringBatteryOptimizations: ignoring,
+    alreadyShown: alreadyShown,
+  )) {
+    return;
+  }
+  final context = appNavigatorKey.currentContext;
+  if (context == null || !context.mounted) return;
+  try {
+    await storage.write(flagKey, '1');
+  } catch (_) {
+    // 标记写失败最多下次再提示一次，不阻塞本次引导。
+  }
+  if (!context.mounted) return;
+  final goSettings = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('让后台传输更稳'),
+      content: const Text(
+        'Android 的电池优化可能在切到后台后中断文件传输。'
+        '建议允许 RelayDrop 忽略电池优化；不允许也能正常使用，'
+        '只是大文件传输时最好保持 App 在前台。',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('以后再说'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(true),
+          child: const Text('去设置'),
+        ),
+      ],
+    ),
+  );
+  if (goSettings == true) {
+    await integration.requestIgnoreBatteryOptimizations();
+  }
+}
 
 /// 拖拽文件到窗口：加入发送列表并跳发送页（未绑定时忽略，
 /// 发送状态在未绑定时会被重置，留着也没用）。
@@ -190,8 +367,9 @@ final class LinuxDesktopUiNotifier extends Notifier<LinuxDesktopUiState> {
   Future<void> setCloseToTray(bool enabled) async {
     final store = ref.read(linuxSettingsStoreProvider);
     if (store == null) return;
-    final settings =
-        await store.update((c) => c.copyWith(closeToTray: enabled));
+    final settings = await store.update(
+      (c) => c.copyWith(closeToTray: enabled),
+    );
     state = LinuxDesktopUiState(
       settings: settings,
       autostartEnabled: state.autostartEnabled,
@@ -245,8 +423,9 @@ final serviceProvider = Provider<RelayDropService>((ref) {
 
 // ---- 主题 ----
 
-final themeModeProvider =
-    NotifierProvider<ThemeModeNotifier, ThemeMode>(ThemeModeNotifier.new);
+final themeModeProvider = NotifierProvider<ThemeModeNotifier, ThemeMode>(
+  ThemeModeNotifier.new,
+);
 
 final class ThemeModeNotifier extends Notifier<ThemeMode> {
   @override
@@ -257,8 +436,9 @@ final class ThemeModeNotifier extends Notifier<ThemeMode> {
 
 // ---- 导航 ----
 
-final navIndexProvider =
-    NotifierProvider<NavIndexNotifier, int>(NavIndexNotifier.new);
+final navIndexProvider = NotifierProvider<NavIndexNotifier, int>(
+  NavIndexNotifier.new,
+);
 
 final class NavIndexNotifier extends Notifier<int> {
   @override
@@ -275,6 +455,7 @@ final class SessionState {
     this.serverInfo,
     this.offline = false,
     this.notice,
+    this.realtimeConnected = false,
   });
 
   final BindingInfo? binding;
@@ -286,6 +467,10 @@ final class SessionState {
   /// 一次性提示（如凭证失效原因），绑定页展示。
   final String? notice;
 
+  /// WebSocket 事件通道是否已连接（T10）。未连接时靠心跳轮询兜底，
+  /// 功能不缺失，只是新文件提示延迟到下个心跳周期。
+  final bool realtimeConnected;
+
   bool get isBound => binding != null;
 
   SessionState copyWith({
@@ -294,32 +479,45 @@ final class SessionState {
     bool? offline,
     String? notice,
     bool clearNotice = false,
+    bool? realtimeConnected,
   }) {
     return SessionState(
       binding: binding ?? this.binding,
       serverInfo: serverInfo ?? this.serverInfo,
       offline: offline ?? this.offline,
       notice: clearNotice ? null : (notice ?? this.notice),
+      realtimeConnected: realtimeConnected ?? this.realtimeConnected,
     );
   }
 }
 
-final sessionProvider =
-    AsyncNotifierProvider<SessionNotifier, SessionState>(SessionNotifier.new);
+final sessionProvider = AsyncNotifierProvider<SessionNotifier, SessionState>(
+  SessionNotifier.new,
+);
 
 final class SessionNotifier extends AsyncNotifier<SessionState> {
   Timer? _heartbeatTimer;
+  protocol.RelayDropEventClient? _eventClient;
+  bool _realtimeUnsupported = false;
+  StreamSubscription<protocol.EventConnectionState>? _eventStatesSub;
+  Timer? _eventRefreshTimer;
+  final Set<String> _pendingRefreshes = {};
 
   RelayDropService get _service => ref.read(serviceProvider);
 
   @override
   Future<SessionState> build() async {
-    ref.onDispose(() => _heartbeatTimer?.cancel());
+    ref.onDispose(() {
+      _heartbeatTimer?.cancel();
+      _eventRefreshTimer?.cancel();
+      unawaited(_stopEvents());
+    });
     final binding = await _service.restore();
     if (binding == null) {
       return SessionState(notice: _service.restoreNotice);
     }
     _startHeartbeat();
+    _startEvents();
     return SessionState(
       binding: binding,
       serverInfo: _service.serverInfo,
@@ -338,6 +536,17 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
     if (!_service.isBound) return;
     try {
       final result = await _service.heartbeat();
+      if (_eventClient == null && !_realtimeUnsupported) {
+        // 离线恢复后 server-info 可能还没拉到：补拉并启动推送订阅。
+        if (_service.serverInfo == null) {
+          try {
+            await _service.refreshServerInfo();
+          } catch (_) {
+            // 拉不到就继续轮询，下个心跳再试。
+          }
+        }
+        _startEvents();
+      }
       final pending = ref.read(inboxPendingCountProvider);
       ref
           .read(inboxPendingCountProvider.notifier)
@@ -350,12 +559,30 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
           unawaited(integration.notifyNewFiles(result.inboxPendingCount));
         }
       }
+      // T08：Android 新文件通知（点开进收件箱）；权限被拒时静默。
+      final androidNotifier = ref.read(androidNotifierProvider);
+      if (androidNotifier != null && result.inboxPendingCount > pending) {
+        unawaited(
+          androidNotifier.show(
+            NotificationRequest(
+              id: 'inbox-pending',
+              title: '有新文件待接收',
+              body: '${result.inboxPendingCount} 个文件在收件箱等你接收',
+              payload: 'inbox',
+            ),
+          ),
+        );
+      }
       final current = state.value;
       if (current != null && current.offline) {
         state = AsyncData(current.copyWith(offline: false));
         await refreshAll();
+      } else if (_eventClient?.isConnected != true) {
+        // 轮询兜底（T10）：WebSocket 未连接（服务端不支持/断线退避中）
+        // 时，每个心跳周期全量刷新，保证新文件与设备状态最终可见。
+        await refreshAll();
       } else if (result.inboxPendingCount != pending) {
-        // 待收数变化（新文件到达/他处已处理）：刷新收件箱。
+        // 已连接但待收数对不上（疑似漏事件）：刷新收件箱对账。
         await ref.read(inboxProvider.notifier).refresh();
       }
     } catch (error) {
@@ -384,11 +611,13 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
       SessionState(binding: binding, serverInfo: _service.serverInfo),
     );
     _startHeartbeat();
+    _startEvents();
     await refreshAll();
   }
 
   /// 解绑本机。服务器不可达时抛错，UI 可询问是否只清本地。
   Future<void> unbind({bool localOnly = false}) async {
+    await _stopEvents();
     await _service.unbind(localOnly: localOnly);
     _heartbeatTimer?.cancel();
     ref.read(inboxPendingCountProvider.notifier).set(0);
@@ -400,11 +629,91 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
     final current = state.value;
     if (current == null || !current.isBound) return;
     _heartbeatTimer?.cancel();
+    await _stopEvents();
     await _service.clearLocalSession();
     ref.read(inboxPendingCountProvider.notifier).set(0);
-    state = const AsyncData(
-      SessionState(notice: '本机凭证已失效（可能已被解绑），请重新绑定。'),
+    state = const AsyncData(SessionState(notice: '本机凭证已失效（可能已被解绑），请重新绑定。'));
+  }
+
+  // ---- WebSocket 事件订阅（T10） ----
+  // 事件只做提示：收到事件后刷新对应列表，权威状态以 REST 为准；
+  // 连接建立/重连/丢帧时全量对账。刷新做 300ms 合并，
+  // 避免事件突发时连环请求。
+
+  void _startEvents() {
+    _realtimeUnsupported = false;
+    unawaited(_stopEvents());
+    final client = _service.createEventClient(
+      onEvent: _onRealtimeEvent,
+      onReconcile: (_) async => _scheduleRefresh({'devices', 'inbox', 'sent'}),
     );
+    _eventClient = client;
+    if (client == null) {
+      // 服务端不支持推送时不再重试（信息未知时心跳会再试）；
+      // 无论哪种都由心跳轮询兜底。
+      _realtimeUnsupported = _service.serverInfo?.websocketEnabled == false;
+      return;
+    }
+    _eventStatesSub = client.states.listen((connectionState) {
+      final current = state.value;
+      if (current == null) return;
+      final connected =
+          connectionState == protocol.EventConnectionState.connected;
+      if (current.realtimeConnected != connected) {
+        state = AsyncData(current.copyWith(realtimeConnected: connected));
+      }
+    });
+    client.start();
+  }
+
+  Future<void> _stopEvents() async {
+    // 先同步捕获并摘除引用：_startEvents 会紧接着装新客户端，
+    // 本函数的 await 之后不能误停新客户端。
+    final client = _eventClient;
+    _eventClient = null;
+    final sub = _eventStatesSub;
+    _eventStatesSub = null;
+    _eventRefreshTimer?.cancel();
+    _eventRefreshTimer = null;
+    _pendingRefreshes.clear();
+    await sub?.cancel();
+    await client?.stop();
+  }
+
+  void _onRealtimeEvent(protocol.RelayDropEvent event) {
+    switch (event.type) {
+      case protocol.RelayDropEventType.transferReady:
+        _scheduleRefresh({'inbox'});
+      case protocol.RelayDropEventType.transferUpdated:
+      case protocol.RelayDropEventType.transferFinished:
+        _scheduleRefresh({'inbox', 'sent'});
+      case protocol.RelayDropEventType.deviceOnline:
+      case protocol.RelayDropEventType.deviceOffline:
+        _scheduleRefresh({'devices'});
+      case protocol.RelayDropEventType.deviceRevoked:
+        // 解绑会取消涉及该设备的未完成传输，全部刷新。
+        _scheduleRefresh({'devices', 'inbox', 'sent'});
+      default:
+        break; // hello/pong/未知事件不直接刷新（hello 走对账回调）
+    }
+  }
+
+  void _scheduleRefresh(Set<String> targets) {
+    _pendingRefreshes.addAll(targets);
+    _eventRefreshTimer?.cancel();
+    _eventRefreshTimer = Timer(const Duration(milliseconds: 300), () {
+      final pending = Set<String>.of(_pendingRefreshes);
+      _pendingRefreshes.clear();
+      if (pending.contains('devices')) {
+        unawaited(ref.read(devicesProvider.notifier).refresh());
+      }
+      if (pending.contains('inbox')) {
+        unawaited(ref.read(inboxProvider.notifier).refresh());
+      }
+      if (pending.contains('sent')) {
+        unawaited(ref.read(sentProvider.notifier).refresh());
+      }
+    });
   }
 
   /// 刷新全部数据页（绑定成功、离线恢复后调用）。
@@ -419,8 +728,9 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
 
 /// 收件箱待接收（ready）数量，导航角标用。
 /// 来源：心跳 inbox_pending_count 与收件箱刷新，两者取最新。
-final inboxPendingCountProvider =
-    NotifierProvider<PendingCountNotifier, int>(PendingCountNotifier.new);
+final inboxPendingCountProvider = NotifierProvider<PendingCountNotifier, int>(
+  PendingCountNotifier.new,
+);
 
 final class PendingCountNotifier extends Notifier<int> {
   @override
@@ -452,6 +762,7 @@ final class ListPageState<T> {
 abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
   List<T> _items = const [];
   bool _loading = false;
+  bool _refreshQueued = false;
   String? _errorMessage;
   bool _hasLoaded = false;
   String? _loadedBindingId;
@@ -485,7 +796,12 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
 
   Future<void> refresh() async {
     final service = ref.read(serviceProvider);
-    if (!service.isBound || _loading) return;
+    if (!service.isBound) return;
+    if (_loading) {
+      // 刷新进行中又收到事件：排队再刷一次，避免漏掉最新状态。
+      _refreshQueued = true;
+      return;
+    }
     _loading = true;
     state = _snapshot();
     try {
@@ -499,6 +815,10 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
     } finally {
       _loading = false;
       state = _snapshot();
+      if (_refreshQueued) {
+        _refreshQueued = false;
+        scheduleMicrotask(() => unawaited(refresh()));
+      }
     }
   }
 }
@@ -558,8 +878,15 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
       transfer.id,
       const DownloadUiState(phase: TransferPhase.downloading),
     );
+    // T08：Android 接收期间前台服务保活 + 进度通知。
+    final lease =
+        await ref.read(androidBackgroundKeeperProvider)?.acquireForTask(
+              taskId: 'download-${transfer.id}',
+              reason: '正在接收文件',
+              payload: 'inbox',
+            );
     try {
-      final outcome = await ref.read(serviceProvider).acceptAndDownload(
+      final rawOutcome = await ref.read(serviceProvider).acceptAndDownload(
             transfer: transfer,
             onProgress: (progress) {
               progressNotifier.set(
@@ -572,14 +899,41 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
                   currentFileName: progress.currentFileName,
                 ),
               );
+              unawaited(
+                lease?.update(
+                  title: '正在接收文件',
+                  body: progress.currentFileName ?? '下载中…',
+                  percent: notificationProgressPercent(progress.fraction),
+                  payload: 'inbox',
+                ),
+              );
             },
           );
+      // Android：暂存文件发布到下载/RelayDrop（失败保留暂存文件，
+      // 不把已 ack 的下载报成失败）。
+      final outcome = await _publishAndroidDownloads(ref, rawOutcome);
       progressNotifier.remove(transfer.id);
       final integration = ref.read(linuxIntegrationProvider);
       if (integration != null) {
-        unawaited(integration.notifyDownloadCompleted(
-          '已保存 ${outcome.savedFileNames.join('、')} 到 ${outcome.directoryPath}',
-        ));
+        unawaited(
+          integration.notifyDownloadCompleted(
+            '已保存 ${outcome.savedFileNames.join('、')} 到 ${outcome.directoryPath}',
+          ),
+        );
+      }
+      final androidNotifier = ref.read(androidNotifierProvider);
+      if (androidNotifier != null) {
+        unawaited(
+          androidNotifier.show(
+            NotificationRequest(
+              id: 'download-complete-${transfer.id}',
+              title: '接收完成',
+              body:
+                  '已保存 ${outcome.savedFileNames.join('、')} 到 ${outcome.directoryPath}',
+              payload: 'inbox',
+            ),
+          ),
+        );
       }
       await refresh();
       return outcome;
@@ -592,8 +946,23 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
           cancelled: error is TransferCancelledException,
         ),
       );
+      final androidNotifier = ref.read(androidNotifierProvider);
+      if (androidNotifier != null && error is! TransferCancelledException) {
+        unawaited(
+          androidNotifier.show(
+            NotificationRequest(
+              id: 'download-failed-${transfer.id}',
+              title: '接收失败',
+              body: userMessageForError(error),
+              payload: 'inbox',
+            ),
+          ),
+        );
+      }
       await refresh();
       rethrow;
+    } finally {
+      await lease?.release();
     }
   }
 
@@ -628,6 +997,34 @@ final class DownloadUiState {
       phase == TransferPhase.queued;
 }
 
+/// Android 下载发布：把暂存目录里已校验的文件逐个流式发布到
+/// 下载/RelayDrop 并删除暂存副本。任一文件发布失败时保留其
+/// 暂存文件、位置说明回退暂存目录，用户仍能找回文件。
+Future<DownloadOutcome> _publishAndroidDownloads(
+  Ref ref,
+  DownloadOutcome outcome,
+) async {
+  final publisher = ref.read(androidDownloadPublisherProvider);
+  if (publisher == null) return outcome;
+  final saved = <String>[];
+  var allPublished = true;
+  for (final name in outcome.savedFileNames) {
+    final staging = File('${outcome.directoryPath}/$name');
+    try {
+      final published = await publisher.publish(path: staging.path, name: name);
+      saved.add(published.name);
+      if (await staging.exists()) await staging.delete();
+    } catch (_) {
+      allPublished = false;
+      saved.add(name);
+    }
+  }
+  return DownloadOutcome(
+    savedFileNames: saved,
+    directoryPath: allPublished ? '下载/RelayDrop' : outcome.directoryPath,
+  );
+}
+
 final downloadProgressProvider =
     NotifierProvider<DownloadProgressNotifier, Map<String, DownloadUiState>>(
   DownloadProgressNotifier.new,
@@ -649,8 +1046,9 @@ final class DownloadProgressNotifier
 
 // ---- 发件记录 ----
 
-final sentProvider =
-    NotifierProvider<SentNotifier, ListPageState<Transfer>>(SentNotifier.new);
+final sentProvider = NotifierProvider<SentNotifier, ListPageState<Transfer>>(
+  SentNotifier.new,
+);
 
 final class SentNotifier extends _ListNotifier<Transfer> {
   @override
@@ -740,8 +1138,9 @@ final class SendState {
   }
 }
 
-final sendProvider =
-    NotifierProvider<SendNotifier, SendState>(SendNotifier.new);
+final sendProvider = NotifierProvider<SendNotifier, SendState>(
+  SendNotifier.new,
+);
 
 final class SendNotifier extends Notifier<SendState> {
   String? _taskId;
@@ -833,6 +1232,13 @@ final class SendNotifier extends Notifier<SendState> {
       phase: TransferPhase.hashing,
       clearError: true,
     );
+    // T08：Android 发送期间前台服务保活 + 进度通知。
+    final lease =
+        await ref.read(androidBackgroundKeeperProvider)?.acquireForTask(
+              taskId: taskId,
+              reason: '正在发送 ${state.files.length} 个文件',
+              payload: 'send',
+            );
     try {
       await service.send(
         taskId: taskId,
@@ -846,6 +1252,14 @@ final class SendNotifier extends Notifier<SendState> {
             progress: progress.fraction,
             phase: progress.phase,
             transferId: progress.transferId,
+          );
+          unawaited(
+            lease?.update(
+              title: '正在发送文件',
+              body: progress.currentFileName ?? '上传中…',
+              percent: notificationProgressPercent(progress.fraction),
+              payload: 'send',
+            ),
           );
         },
         onTransferCreated: (transferId) {
@@ -867,6 +1281,39 @@ final class SendNotifier extends Notifier<SendState> {
       if (integration != null) {
         unawaited(integration.notifySendCompleted());
       }
+      final androidNotifier = ref.read(androidNotifierProvider);
+      if (androidNotifier != null) {
+        unawaited(
+          androidNotifier.show(
+            NotificationRequest(
+              id: 'send-complete-$taskId',
+              title: '发送完成',
+              body: '文件已送达服务器，等待对方接收',
+              payload: 'sent',
+            ),
+          ),
+        );
+      }
+      // 分享/SAF 的 incoming 副本发送成功后删除并移出列表，
+      // 不占空间、也不会留下指向已删副本的重发入口；
+      // 用户自己路径的文件不在 incoming 目录，不受影响。
+      final incomingCopies = [
+        for (final file in state.files)
+          if (file is LocalFileSource && isIncomingCachePath(file.path)) file,
+      ];
+      if (incomingCopies.isNotEmpty) {
+        state = state.copyWith(
+          files: [
+            for (final file in state.files)
+              if (!incomingCopies.contains(file)) file,
+          ],
+        );
+        for (final file in incomingCopies) {
+          unawaited(
+            File(file.path).delete().catchError((_) => File(file.path)),
+          );
+        }
+      }
       await ref.read(sentProvider.notifier).refresh();
     } catch (error) {
       final cancelled = error is TransferCancelledException;
@@ -878,8 +1325,22 @@ final class SendNotifier extends Notifier<SendState> {
         clearProgress: cancelled,
         clearResume: cancelled,
       );
+      final androidNotifier = ref.read(androidNotifierProvider);
+      if (androidNotifier != null && !cancelled) {
+        unawaited(
+          androidNotifier.show(
+            NotificationRequest(
+              id: 'send-failed-$taskId',
+              title: '发送失败',
+              body: userMessageForError(error),
+              payload: 'send',
+            ),
+          ),
+        );
+      }
       await ref.read(sentProvider.notifier).refresh();
     } finally {
+      await lease?.release();
       if (_taskId == taskId) _taskId = null;
     }
   }

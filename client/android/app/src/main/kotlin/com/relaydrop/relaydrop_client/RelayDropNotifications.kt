@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.os.Build
 
 /**
@@ -59,8 +60,9 @@ object RelayDropNotifications {
     }
 
     fun notificationIdFor(id: String): Int =
-        // 与前台服务通知 ID 错开，避免事件通知覆盖进度通知。
-        0x52441000 + (id.hashCode() and 0x0FFF)
+        // 与前台服务通知 ID 错开，避免事件通知覆盖进度通知；
+        // 掩码取 20 位降低不同 id 撞号概率（同 id 仍稳定覆盖）。
+        0x52441000 + (id.hashCode() and 0xFFFFF)
 
     fun tapPendingIntent(context: Context, payload: String?, requestCode: Int): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
@@ -119,7 +121,8 @@ object RelayDropNotifications {
         }
         val cancelPendingIntent = PendingIntent.getService(
             context,
-            taskId.hashCode(),
+            // 与点开通知的 requestCode 错开，避免 PendingIntent 互相覆盖。
+            0x52442000 + (taskId.hashCode() and 0xFFFFF),
             cancelIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -134,7 +137,10 @@ object RelayDropNotifications {
             )
             .addAction(
                 Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel,
+                    Icon.createWithResource(
+                        context,
+                        android.R.drawable.ic_menu_close_clear_cancel,
+                    ),
                     "取消",
                     cancelPendingIntent,
                 ).build(),

@@ -51,6 +51,22 @@ class SettingsPage extends ConsumerWidget {
                 ),
                 const Divider(height: 1),
                 ListTile(
+                  leading: Icon(
+                    session?.realtimeConnected == true
+                        ? Icons.sensors
+                        : Icons.sensors_off_outlined,
+                  ),
+                  title: const Text('实时推送'),
+                  subtitle: Text(
+                    serverInfo?.websocketEnabled == false
+                        ? '服务端不支持，新文件靠定时刷新提示'
+                        : session?.realtimeConnected == true
+                            ? '已连接，新文件到达立即提示'
+                            : '未连接，暂时靠定时刷新提示（自动重连中）',
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
                   leading: const Icon(Icons.person_outline),
                   title: Text(binding.username),
                   subtitle: Text('本机设备名：${binding.deviceName}'),

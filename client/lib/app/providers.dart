@@ -11,6 +11,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:core_domain/core_domain.dart';
+import 'package:core_protocol/core_protocol.dart' as protocol;
 import 'package:core_transfer/core_transfer.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -109,6 +110,7 @@ final class SessionState {
     this.serverInfo,
     this.offline = false,
     this.notice,
+    this.realtimeConnected = false,
   });
 
   final BindingInfo? binding;
@@ -120,6 +122,10 @@ final class SessionState {
   /// 一次性提示（如凭证失效原因），绑定页展示。
   final String? notice;
 
+  /// WebSocket 事件通道是否已连接（T10）。未连接时靠心跳轮询兜底，
+  /// 功能不缺失，只是新文件提示延迟到下个心跳周期。
+  final bool realtimeConnected;
+
   bool get isBound => binding != null;
 
   SessionState copyWith({
@@ -128,12 +134,14 @@ final class SessionState {
     bool? offline,
     String? notice,
     bool clearNotice = false,
+    bool? realtimeConnected,
   }) {
     return SessionState(
       binding: binding ?? this.binding,
       serverInfo: serverInfo ?? this.serverInfo,
       offline: offline ?? this.offline,
       notice: clearNotice ? null : (notice ?? this.notice),
+      realtimeConnected: realtimeConnected ?? this.realtimeConnected,
     );
   }
 }
@@ -143,17 +151,27 @@ final sessionProvider =
 
 final class SessionNotifier extends AsyncNotifier<SessionState> {
   Timer? _heartbeatTimer;
+  protocol.RelayDropEventClient? _eventClient;
+  bool _realtimeUnsupported = false;
+  StreamSubscription<protocol.EventConnectionState>? _eventStatesSub;
+  Timer? _eventRefreshTimer;
+  final Set<String> _pendingRefreshes = {};
 
   RelayDropService get _service => ref.read(serviceProvider);
 
   @override
   Future<SessionState> build() async {
-    ref.onDispose(() => _heartbeatTimer?.cancel());
+    ref.onDispose(() {
+      _heartbeatTimer?.cancel();
+      _eventRefreshTimer?.cancel();
+      unawaited(_stopEvents());
+    });
     final binding = await _service.restore();
     if (binding == null) {
       return SessionState(notice: _service.restoreNotice);
     }
     _startHeartbeat();
+    _startEvents();
     return SessionState(
       binding: binding,
       serverInfo: _service.serverInfo,
@@ -172,6 +190,17 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
     if (!_service.isBound) return;
     try {
       final result = await _service.heartbeat();
+      if (_eventClient == null && !_realtimeUnsupported) {
+        // 离线恢复后 server-info 可能还没拉到：补拉并启动推送订阅。
+        if (_service.serverInfo == null) {
+          try {
+            await _service.refreshServerInfo();
+          } catch (_) {
+            // 拉不到就继续轮询，下个心跳再试。
+          }
+        }
+        _startEvents();
+      }
       final pending = ref.read(inboxPendingCountProvider);
       ref
           .read(inboxPendingCountProvider.notifier)
@@ -180,8 +209,12 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
       if (current != null && current.offline) {
         state = AsyncData(current.copyWith(offline: false));
         await refreshAll();
+      } else if (_eventClient?.isConnected != true) {
+        // 轮询兜底（T10）：WebSocket 未连接（服务端不支持/断线退避中）
+        // 时，每个心跳周期全量刷新，保证新文件与设备状态最终可见。
+        await refreshAll();
       } else if (result.inboxPendingCount != pending) {
-        // 待收数变化（新文件到达/他处已处理）：刷新收件箱。
+        // 已连接但待收数对不上（疑似漏事件）：刷新收件箱对账。
         await ref.read(inboxProvider.notifier).refresh();
       }
     } catch (error) {
@@ -210,11 +243,13 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
       SessionState(binding: binding, serverInfo: _service.serverInfo),
     );
     _startHeartbeat();
+    _startEvents();
     await refreshAll();
   }
 
   /// 解绑本机。服务器不可达时抛错，UI 可询问是否只清本地。
   Future<void> unbind({bool localOnly = false}) async {
+    await _stopEvents();
     await _service.unbind(localOnly: localOnly);
     _heartbeatTimer?.cancel();
     ref.read(inboxPendingCountProvider.notifier).set(0);
@@ -226,11 +261,93 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
     final current = state.value;
     if (current == null || !current.isBound) return;
     _heartbeatTimer?.cancel();
+    await _stopEvents();
     await _service.clearLocalSession();
     ref.read(inboxPendingCountProvider.notifier).set(0);
     state = const AsyncData(
       SessionState(notice: '本机凭证已失效（可能已被解绑），请重新绑定。'),
     );
+  }
+
+  // ---- WebSocket 事件订阅（T10） ----
+  // 事件只做提示：收到事件后刷新对应列表，权威状态以 REST 为准；
+  // 连接建立/重连/丢帧时全量对账。刷新做 300ms 合并，
+  // 避免事件突发时连环请求。
+
+  void _startEvents() {
+    _realtimeUnsupported = false;
+    unawaited(_stopEvents());
+    final client = _service.createEventClient(
+      onEvent: _onRealtimeEvent,
+      onReconcile: (_) async => _scheduleRefresh({'devices', 'inbox', 'sent'}),
+    );
+    _eventClient = client;
+    if (client == null) {
+      // 服务端不支持推送时不再重试（信息未知时心跳会再试）；
+      // 无论哪种都由心跳轮询兜底。
+      _realtimeUnsupported = _service.serverInfo?.websocketEnabled == false;
+      return;
+    }
+    _eventStatesSub = client.states.listen((connectionState) {
+      final current = state.value;
+      if (current == null) return;
+      final connected =
+          connectionState == protocol.EventConnectionState.connected;
+      if (current.realtimeConnected != connected) {
+        state = AsyncData(current.copyWith(realtimeConnected: connected));
+      }
+    });
+    client.start();
+  }
+
+  Future<void> _stopEvents() async {
+    // 先同步捕获并摘除引用：_startEvents 会紧接着装新客户端，
+    // 本函数的 await 之后不能误停新客户端。
+    final client = _eventClient;
+    _eventClient = null;
+    final sub = _eventStatesSub;
+    _eventStatesSub = null;
+    _eventRefreshTimer?.cancel();
+    _eventRefreshTimer = null;
+    _pendingRefreshes.clear();
+    await sub?.cancel();
+    await client?.stop();
+  }
+
+  void _onRealtimeEvent(protocol.RelayDropEvent event) {
+    switch (event.type) {
+      case protocol.RelayDropEventType.transferReady:
+        _scheduleRefresh({'inbox'});
+      case protocol.RelayDropEventType.transferUpdated:
+      case protocol.RelayDropEventType.transferFinished:
+        _scheduleRefresh({'inbox', 'sent'});
+      case protocol.RelayDropEventType.deviceOnline:
+      case protocol.RelayDropEventType.deviceOffline:
+        _scheduleRefresh({'devices'});
+      case protocol.RelayDropEventType.deviceRevoked:
+        // 解绑会取消涉及该设备的未完成传输，全部刷新。
+        _scheduleRefresh({'devices', 'inbox', 'sent'});
+      default:
+        break; // hello/pong/未知事件不直接刷新（hello 走对账回调）
+    }
+  }
+
+  void _scheduleRefresh(Set<String> targets) {
+    _pendingRefreshes.addAll(targets);
+    _eventRefreshTimer?.cancel();
+    _eventRefreshTimer = Timer(const Duration(milliseconds: 300), () {
+      final pending = Set<String>.of(_pendingRefreshes);
+      _pendingRefreshes.clear();
+      if (pending.contains('devices')) {
+        unawaited(ref.read(devicesProvider.notifier).refresh());
+      }
+      if (pending.contains('inbox')) {
+        unawaited(ref.read(inboxProvider.notifier).refresh());
+      }
+      if (pending.contains('sent')) {
+        unawaited(ref.read(sentProvider.notifier).refresh());
+      }
+    });
   }
 
   /// 刷新全部数据页（绑定成功、离线恢复后调用）。
@@ -278,6 +395,7 @@ final class ListPageState<T> {
 abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
   List<T> _items = const [];
   bool _loading = false;
+  bool _refreshQueued = false;
   String? _errorMessage;
   bool _hasLoaded = false;
   String? _loadedBindingId;
@@ -311,7 +429,12 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
 
   Future<void> refresh() async {
     final service = ref.read(serviceProvider);
-    if (!service.isBound || _loading) return;
+    if (!service.isBound) return;
+    if (_loading) {
+      // 刷新进行中又收到事件：排队再刷一次，避免漏掉最新状态。
+      _refreshQueued = true;
+      return;
+    }
     _loading = true;
     state = _snapshot();
     try {
@@ -325,6 +448,10 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
     } finally {
       _loading = false;
       state = _snapshot();
+      if (_refreshQueued) {
+        _refreshQueued = false;
+        scheduleMicrotask(() => unawaited(refresh()));
+      }
     }
   }
 }

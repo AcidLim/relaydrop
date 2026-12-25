@@ -3,5 +3,7 @@
 library;
 
 export 'src/client.dart';
+export 'src/event_client.dart';
+export 'src/events.dart';
 export 'src/errors.dart';
 export 'src/models.dart';

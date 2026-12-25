@@ -23,7 +23,7 @@ func handleServerInfo(deps Deps) http.HandlerFunc {
 			"protocol_version":     "1.0",
 			"min_protocol_version": "1.0",
 			"features": map[string]any{
-				"websocket":            false,
+				"websocket":            true, // T10 起支持（GET /api/v1/ws）
 				"text_transfer":        false,
 				"registration_enabled": false,
 			},

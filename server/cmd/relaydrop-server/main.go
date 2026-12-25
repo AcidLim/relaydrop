@@ -23,6 +23,8 @@
 //	RELAYDROP_MAX_CHUNK_SIZE / RELAYDROP_RETENTION_DAYS /
 //	RELAYDROP_UPLOAD_TIMEOUT_HOURS / RELAYDROP_HEARTBEAT_ONLINE_SECONDS
 //	                      覆盖 server-info 的 limits（整数，字节/天/小时/秒）
+//	RELAYDROP_WS_MAX_CONNECTIONS / RELAYDROP_WS_MAX_PER_DEVICE
+//	                      WebSocket 连接上限（全局/单设备，T10）
 package main
 
 import (
@@ -45,6 +47,7 @@ import (
 	"github.com/AcidLim/relaydrop/server/internal/auth"
 	"github.com/AcidLim/relaydrop/server/internal/devices"
 	"github.com/AcidLim/relaydrop/server/internal/httpapi"
+	"github.com/AcidLim/relaydrop/server/internal/notify"
 	"github.com/AcidLim/relaydrop/server/internal/storage"
 	"github.com/AcidLim/relaydrop/server/internal/store"
 	"github.com/AcidLim/relaydrop/server/internal/transfers"
@@ -82,12 +85,14 @@ const usage = `usage:
   relaydrop-server user add <name> create account (password via RELAYDROP_PASSWORD or prompt)`
 
 type config struct {
-	addr       string
-	dbPath     string
-	stagingDir string
-	serverName string
-	trustProxy bool
-	limits     httpapi.Limits
+	addr           string
+	dbPath         string
+	stagingDir     string
+	serverName     string
+	trustProxy     bool
+	limits         httpapi.Limits
+	wsMaxConns     int
+	wsMaxPerDevice int
 }
 
 func loadConfig() (config, error) {
@@ -128,6 +133,20 @@ func loadConfig() (config, error) {
 		{"RELAYDROP_HEARTBEAT_ONLINE_SECONDS", &cfg.limits.HeartbeatOnlineSeconds},
 	}
 	for _, v := range intVars {
+		n := int64(*v.dst)
+		if err := envInt64(v.env, &n); err != nil {
+			return config{}, err
+		}
+		*v.dst = int(n)
+	}
+	wsVars := []struct {
+		env string
+		dst *int
+	}{
+		{"RELAYDROP_WS_MAX_CONNECTIONS", &cfg.wsMaxConns},
+		{"RELAYDROP_WS_MAX_PER_DEVICE", &cfg.wsMaxPerDevice},
+	}
+	for _, v := range wsVars {
 		n := int64(*v.dst)
 		if err := envInt64(v.env, &n); err != nil {
 			return config{}, err
@@ -211,6 +230,12 @@ func serve() error {
 			CleanupInterval:     time.Hour,
 		})
 
+	// T10 WebSocket 推送：Hub 管连接与定向推送；解绑时先断开
+	// 该设备的 WS 并通知同账号其他设备，再清理传输暂存。
+	hub := notify.NewHub(notify.Config{
+		MaxConnections: cfg.wsMaxConns,
+		MaxPerDevice:   cfg.wsMaxPerDevice,
+	}, logger)
 	mux := httpapi.NewMux(httpapi.Deps{
 		Devices: svc,
 		Logger:  logger,
@@ -220,7 +245,14 @@ func serve() error {
 			Limits:        cfg.limits,
 			TrustProxy:    cfg.trustProxy,
 		},
-		OnDeviceRevoked: transferSvc.OnDeviceRevoked,
+		OnDeviceRevoked: func(ctx context.Context, deviceID string) error {
+			hub.RevokeDevice(deviceID)
+			return transferSvc.OnDeviceRevoked(ctx, deviceID)
+		},
+	})
+	httpapi.RegisterWebSocketRoutes(mux, httpapi.WebSocketDeps{
+		Hub:  hub,
+		Auth: svc,
 	})
 
 	// 传输路由注册到子 mux，整体套 T02 认证中间件后挂到主 mux；
@@ -243,8 +275,9 @@ func serve() error {
 	mux.HandleFunc("/api/v1/transfers/", authedTransfers)
 	mux.HandleFunc("/api/v1/inbox", authedTransfers)
 	srv := &http.Server{
-		Addr:    cfg.addr,
-		Handler: mux,
+		Addr: cfg.addr,
+		// Observe 从状态变更的成功响应生成推送事件（notify 包内）。
+		Handler: hub.Observe(mux),
 		// 不设 WriteTimeout：后续分块下载可能持续很久（T03）。
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -265,6 +298,7 @@ func serve() error {
 		return err
 	case <-ctx.Done():
 		logger.Info("shutting down")
+		hub.Close() // 劫持的 WS 连接不归 srv.Shutdown 管
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(shutdownCtx)

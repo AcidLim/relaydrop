@@ -119,6 +119,19 @@ class RelayDropClient {
   /// 实际使用的 API 基础地址（已含 `/api/v1`）。
   Uri get apiBase => _apiBase;
 
+  /// WebSocket 事件通道地址（`GET /api/v1/ws`，T10）：
+  /// http→ws、https→wss，保留反代路径前缀。
+  /// 是否可用以 server-info 的 features.websocket 为准。
+  Uri get webSocketUri => _apiBase.replace(
+    scheme: _apiBase.scheme == 'https' ? 'wss' : 'ws',
+    path: '${_apiBase.path}/ws',
+  );
+
+  /// 建立 WebSocket 连接所需的请求头（鉴权与 REST 一致，
+  /// 走 Authorization 头而非 query，避免 token 进日志）。
+  /// 含敏感凭证：不得打印日志。
+  Map<String, String> get webSocketHeaders => _headers();
+
   bool get hasDeviceToken => _deviceToken != null;
 
   /// 绑定成功后注入凭证。传入 null 表示清除（解绑后）。

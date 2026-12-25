@@ -172,7 +172,8 @@ func TestBindErrorsAndServerInfo(t *testing.T) {
 		t.Fatalf("limits: %v", limits)
 	}
 	features, _ := info["features"].(map[string]any)
-	if features["registration_enabled"] != false || features["websocket"] != false {
+	// websocket 自 T10 起为 true。
+	if features["registration_enabled"] != false || features["websocket"] != true {
 		t.Fatalf("features: %v", features)
 	}
 

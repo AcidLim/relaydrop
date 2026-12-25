@@ -17,6 +17,7 @@ import 'package:platform_api/platform_api.dart';
 import '../platform/local_files.dart';
 import '../platform/transfer_runner.dart';
 import 'error_messages.dart';
+import 'io_event_transport.dart';
 import 'repository.dart';
 import 'session_store.dart';
 
@@ -251,6 +252,29 @@ final class RelayDropService {
 
   Future<domain.Heartbeat> heartbeat() =>
       _guard(() => domain.SendHeartbeat(_repo).call());
+
+  /// 创建 WebSocket 事件订阅客户端（T10）。未绑定、服务端信息
+  /// 未知（离线恢复，待心跳恢复后刷新 server-info 再试）、或
+  /// 服务端不支持推送（features.websocket=false）时返回 null，
+  /// 调用方走心跳轮询兜底。
+  /// token 只进连接闭包，不暴露给 UI 状态、不打日志。
+  protocol.RelayDropEventClient? createEventClient({
+    required void Function(protocol.RelayDropEvent event) onEvent,
+    required Future<void> Function(protocol.ReconcileReason reason) onReconcile,
+  }) {
+    final repository = _repository;
+    if (repository == null) return null;
+    if (_serverInfo?.websocketEnabled != true) return null;
+    final client = repository.client;
+    return protocol.RelayDropEventClient(
+      connect: () =>
+          connectIoEvents(client.webSocketUri, client.webSocketHeaders),
+      onEvent: onEvent,
+      onReconcile: onReconcile,
+      // 轮询兜底由现有心跳承担（见 providers 的 _heartbeat），
+      // 不再叠加 onPoll，避免双重轮询。
+    );
+  }
 
   Future<domain.ServerInfo> refreshServerInfo() async {
     final info = await _guard(() => _repo.serverInfo());

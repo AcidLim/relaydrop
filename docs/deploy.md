@@ -10,7 +10,7 @@ RelayDrop 服务端是一个 Go 单二进制（或一个 Docker 容器），自�
 | 场景 | 客户端填的地址 | 适合谁 |
 |---|---|---|
 | 有域名 + Caddy 反代 | `https://relay.example.com` | 有域名、服务器有公网 IP |
-| 无域名 + Tailscale | `http://100.x.y.z:8080` | 没域名，设备都装了 Tailscale（推荐） |
+| 无域名 + Tailscale | `http://100.x.y.z:8080` | 没域名；服务器装 Tailscale，设备用官方 App 或 FlClash 内置出站（推荐） |
 | 无域名 + 局域网 | `http://192.168.x.y:8080` | 只在家里用，网络可信 |
 | 自签证书 | — | **现在走不通**，见下文限制说明 |
 
@@ -91,6 +91,11 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin relaydrop
 sudo mkdir -p /etc/relaydrop
 sudo install -m 0644 ../deploy/relaydrop.env.example /etc/relaydrop/relaydrop.env
 sudoedit /etc/relaydrop/relaydrop.env   # 按需改监听地址、配额等
+# ⚠️ 走 Tailscale 的顺序不能反：先 sudo tailscale up 登录、拿到
+# 100.x 地址（tailscale ip -4 可查），把 RELAYDROP_ADDR 改成
+# 100.x.y.z:8080，再启动服务。Tailscale 只装未登录时拿不到地址，
+# 若用脚本拼 TS_IP=$(tailscale ip -4) 会拼出空值，服务将以
+# :8080 监听所有网卡，明文端口直接暴露公网。
 
 # 5. 启动并设开机自启
 sudo systemctl daemon-reload
@@ -100,8 +105,12 @@ sudo systemctl enable --now relaydrop
 #    必须用 relaydrop 用户跑，否则数据目录权限会乱
 sudo -u relaydrop RELAYDROP_DATA_DIR=/var/lib/relaydrop relaydrop-server user add lin
 
-# 7. 确认服务活着
-curl http://127.0.0.1:8080/api/v1/server-info
+# 7. 确认服务活着（curl 的地址要和监听地址一致）
+#    只监听 Tailscale 地址时 curl 那个地址，curl 127.0.0.1 连不上是正常的；
+#    刚 start 立刻 curl 失败也可能只是还没监听完，等几秒重试。
+curl http://$(tailscale ip -4):8080/api/v1/server-info
+#    只监听 127.0.0.1（配 Caddy）时才用：
+# curl http://127.0.0.1:8080/api/v1/server-info
 ```
 
 说明：
@@ -144,11 +153,36 @@ curl http://127.0.0.1:8080/api/v1/server-info
 
 ### 场景二：无域名，Tailscale / 局域网（没域名就选这个）
 
-**Tailscale（推荐）**：服务器和每台设备都装 Tailscale 并登录同一账号，
-客户端填服务器的 Tailscale 地址 `http://100.x.y.z:8080`
-（`tailscale ip -4` 可查）。地址是 `http` 开头，但流量在
-WireGuard 隧道里全程加密，安全性没问题；客户端因为分不清这是不是
-加密隧道，会对非本机明文 HTTP 弹一次警告，确认地址没填错后继续即可。
+**Tailscale（推荐）**：服务器装 Tailscale 并登录（`sudo tailscale up`，
+打开打印的链接批准这台机器；只装未登录拿不到地址，状态是
+`NeedsLogin`），客户端填服务器的 Tailscale 地址
+`http://100.x.y.z:8080`（`tailscale ip -4` 可查）。地址是 `http`
+开头，但流量在 WireGuard 隧道里全程加密，安全性没问题；客户端
+因为分不清这是不是加密隧道，会对非本机明文 HTTP 弹一次警告，
+确认地址没填错后继续即可。
+
+手机/电脑这边有两种接法，任选其一（都必须和服务器在同一个
+tailnet）：
+
+- **官方 Tailscale App**：装上登录同一账号即可。
+- **FlClash 内置 Tailscale 出站**（已在真实部署验证）：FlClash
+  内核自带 Tailscale 节点，不用再装官方 App——安卓同一时间只能
+  一个 App 占 VPN 通道，这条路正好避免和 FlClash 打架。要求
+  **FlClash ≥ 0.8.93**；用覆写脚本注入 `type: tailscale` 节点
+  （auth key 在 Tailscale 后台生成）和规则，规则必须排在订阅
+  规则前面：
+
+  ```
+  IP-CIDR,100.64.0.0/10,Tailscale,no-resolve
+  DOMAIN-SUFFIX,ts.net,Tailscale
+  ```
+
+  每台设备的节点名（hostname）与 state-dir 要分开，不要共用
+  登录状态。这个节点是**只出站、按需登录**的：配好后后台暂时
+  看不到设备正常，第一次访问服务器地址时才上线；只出站对
+  RelayDrop 足够，因为 App 的连接（含 WebSocket 推送）都是
+  设备主动发起的。auth key 明文存在覆写脚本里，别外发；
+  可复用 key 登录成功后回后台 revoke。
 
 让端口只暴露给 Tailscale 网内、别裸奔公网：
 
@@ -225,7 +259,8 @@ sudo tailscale serve --bg http://127.0.0.1:8080
 | `RELAYDROP_HEARTBEAT_ONLINE_SECONDS` | `90` | 多久没心跳算设备离线 |
 | `RELAYDROP_PASSWORD` | — | 仅 `user add` 建号时用：从环境变量读密码代替交互输入。注意同机其他进程可能看到环境变量，交互输入更安全 |
 
-当前生效的限制可以随时查：`curl http://127.0.0.1:8080/api/v1/server-info`
+当前生效的限制可以随时查：`curl http://<监听地址>:8080/api/v1/server-info`
+（只监听 Tailscale 地址时填 `100.x.y.z`，只监听本机时填 `127.0.0.1`）
 返回的 `limits` 就是，或者用 CLI 的 `relaydrop-cli status`。
 
 ---
@@ -263,7 +298,7 @@ sudo rm -rf /var/lib/relaydrop/*
 sudo tar xzf ~/relaydrop-backup-2026-12-25.tar.gz -C /var/lib/relaydrop
 sudo chown -R relaydrop:relaydrop /var/lib/relaydrop
 sudo systemctl start relaydrop
-curl http://127.0.0.1:8080/api/v1/server-info   # 确认活着
+curl http://$(tailscale ip -4):8080/api/v1/server-info   # 确认活着（地址与监听地址一致；只听本机时换 127.0.0.1）
 ```
 
 Docker 恢复同理：停容器后用 `docker run -v 卷:/data ... tar xzf`
@@ -304,7 +339,8 @@ sudo systemctl restart relaydrop
 
 ## 部署完检查清单
 
-1. `curl http://127.0.0.1:8080/api/v1/server-info` 有 JSON 返回。
+1. `curl http://<监听地址>:8080/api/v1/server-info` 有 JSON 返回
+   （systemd + Tailscale 填 `100.x.y.z`，别填 `127.0.0.1`）。
 2. 账号已建（`user add` 成功输出 `created user ...`）。
 3. 端口暴露范围符合预期：配 Caddy 的只绑 `127.0.0.1`；
    Tailscale 的只绑 `100.*` 或有防火墙挡公网。**明文端口千万别
@@ -312,5 +348,7 @@ sudo systemctl restart relaydrop
 4. 第一台设备绑定成功，能看到设备列表；两台设备互发一个小文件，
    接收端能下载且内容无误，服务器暂存随之清理。
 5. 备份做过一次并知道恢复命令在哪（就是本页上一节）。
+
+日常运维（检查、备份、升级、故障排查）见 [operations.md](operations.md)。
 
 过期判定以服务端系统时钟为准，请确保服务器开启 NTP 时间同步；时钟回拨会推迟过期，时钟快进会提前过期。

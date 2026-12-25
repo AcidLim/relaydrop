@@ -1,0 +1,3 @@
+# RelayDrop HTTPS 反代示例占位 —— 由 T11 完成。
+# 需覆盖三种部署：有域名自动证书 / 无域名内网与 Tailscale / 自签 + 指纹固定（见 AGENT.md 第 7 节）。
+# TODO(T11): reverse_proxy 到 relaydrop-server 监听端口

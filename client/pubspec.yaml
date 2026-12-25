@@ -1,0 +1,26 @@
+name: relaydrop_client
+description: RelayDrop Flutter 客户端（组装层）。T01 仅占位，工程由 T04 初始化。
+publish_to: "none"
+version: 0.1.0
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+  flutter: ">=3.24.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # path 依赖的本地包（不引入 melos），T04 初始化工程时启用：
+  # core_protocol:
+  #   path: ../packages/core_protocol
+  # core_domain:
+  #   path: ../packages/core_domain
+  # core_transfer:
+  #   path: ../packages/core_transfer
+  # design_system:
+  #   path: ../packages/design_system
+  # platform_api:
+  #   path: ../packages/platform_api
+
+flutter:
+  uses-material-design: true

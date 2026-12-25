@@ -1,0 +1,7 @@
+name: core_protocol
+description: 与 docs/protocol.md 一一对应的 API 模型、HTTP 客户端与错误码。纯 Dart，由 T05 实现。
+publish_to: "none"
+version: 0.1.0
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"

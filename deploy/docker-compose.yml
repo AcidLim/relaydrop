@@ -1,0 +1,3 @@
+# RelayDrop 部署占位 —— 由 T11 完成（Docker Compose、Caddy 示例、备份说明）。
+# 服务端为 Go 单二进制，目标环境：普通 Linux 服务器 / NAS（2 核 2G 绰绰有余）。
+# TODO(T11): services.relaydrop-server + 数据卷（SQLite + 文件暂存目录）

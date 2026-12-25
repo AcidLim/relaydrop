@@ -1,0 +1,13 @@
+name: design_system
+description: 设计令牌（颜色/字体/间距）与通用组件。Flutter 包，由 T04 实现。
+publish_to: "none"
+version: 0.1.0
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

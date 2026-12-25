@@ -4,10 +4,10 @@ project(runner LANGUAGES CXX)
 
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
-set(BINARY_NAME "relaydrop_client")
+set(BINARY_NAME "relaydrop")
 # The unique GTK application identifier for this application. See:
 # https://wiki.gnome.org/HowDoI/ChooseApplicationID
-set(APPLICATION_ID "com.relaydrop.relaydrop_client")
+set(APPLICATION_ID "com.relaydrop.RelayDrop")
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.
@@ -126,3 +126,9 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
   install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# T09: install the .desktop entry alongside the bundle so packagers
+# (PKGBUILD/AppImage) and `cmake --install --prefix /usr` get desktop
+# integration; in a plain bundle build it lands in bundle/share/.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../deploy/linux/com.relaydrop.RelayDrop.desktop"
+  DESTINATION "share/applications" COMPONENT Runtime)

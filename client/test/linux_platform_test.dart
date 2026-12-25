@@ -1,0 +1,461 @@
+/// T09 Linux 平台实现测试：设置/自启/token 存储纯逻辑 +
+/// 假 D-Bus 总线上的托盘、通知、portal 协议实测
+/// （无桌面环境也能验证降级与注册流程）。
+library;
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:dbus/dbus.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:platform_api/platform_api.dart';
+import 'package:relaydrop_client/platform/linux/linux_platform.dart';
+import 'package:relaydrop_client/platform/local_files.dart';
+
+void main() {
+  group('LinuxSettingsStore', () {
+    late Directory tempDir;
+    setUp(() async => tempDir = await Directory.systemTemp.createTemp());
+    tearDown(() async => tempDir.delete(recursive: true));
+
+    test('默认关窗到托盘开、无自定义目录；更新后新实例读回', () async {
+      final store = LinuxSettingsStore(configHome: tempDir);
+      final initial = await store.load();
+      expect(initial.closeToTray, isTrue);
+      expect(initial.downloadDirectoryPath, isNull);
+
+      await store.update(
+        (c) => c.copyWith(
+          downloadDirectoryPath: '/home/lin/Downloads/RelayDrop',
+          closeToTray: false,
+        ),
+      );
+      final reloaded = await LinuxSettingsStore(configHome: tempDir).load();
+      expect(reloaded.downloadDirectoryPath, '/home/lin/Downloads/RelayDrop');
+      expect(reloaded.closeToTray, isFalse);
+    });
+
+    test('设置文件损坏时按默认处理不崩溃', () async {
+      final file = File('${tempDir.path}/relaydrop/settings.json');
+      await file.parent.create(recursive: true);
+      await file.writeAsString('not json{{{');
+      final settings = await LinuxSettingsStore(configHome: tempDir).load();
+      expect(settings.closeToTray, isTrue);
+    });
+  });
+
+  group('LinuxAutostart', () {
+    late Directory tempDir;
+    setUp(() async => tempDir = await Directory.systemTemp.createTemp());
+    tearDown(() async => tempDir.delete(recursive: true));
+
+    test('开关写删 autostart .desktop', () async {
+      final autostart = LinuxAutostart(
+        configHome: tempDir,
+        executablePath: '/usr/bin/relaydrop',
+      );
+      expect(autostart.isSupported, isTrue);
+      expect(await autostart.isEnabled(), isFalse);
+
+      await autostart.setEnabled(true);
+      expect(await autostart.isEnabled(), isTrue);
+      final content = await File('${tempDir.path}/autostart/relaydrop.desktop')
+          .readAsString();
+      expect(content, contains('Exec=/usr/bin/relaydrop'));
+      expect(content, contains('Type=Application'));
+
+      await autostart.setEnabled(false);
+      expect(await autostart.isEnabled(), isFalse);
+    });
+
+    test('Hidden=true 视为已禁用；Exec 路径带空格时引用', () async {
+      final file = File('${tempDir.path}/autostart/relaydrop.desktop');
+      await file.parent.create(recursive: true);
+      await file.writeAsString('[Desktop Entry]\nHidden=true\n');
+      final autostart = LinuxAutostart(
+        configHome: tempDir,
+        executablePath: '/opt/my apps/relaydrop',
+      );
+      expect(await autostart.isEnabled(), isFalse);
+      expect(
+        LinuxAutostart.quoteExecArgument('/opt/my apps/relaydrop'),
+        '"/opt/my apps/relaydrop"',
+      );
+      expect(LinuxAutostart.quoteExecArgument('/usr/bin/relaydrop'),
+          '/usr/bin/relaydrop');
+    });
+  });
+
+  group('LinuxSecureStorage', () {
+    test('Secret Service 可用时进钥匙串并删文件副本', () async {
+      final keyring = <String, String>{};
+      final fallback = _MemoryStorage({'device_token': 'old-file-token'});
+      final storage = LinuxSecureStorage(
+        fallback: fallback,
+        runner: (args, {stdin}) async {
+          final key = args.last;
+          switch (args.first) {
+            case 'store':
+              keyring[key] = stdin!;
+              return (exitCode: 0, stdout: '', stderr: '');
+            case 'lookup':
+              final value = keyring[key];
+              return value == null
+                  ? (exitCode: 1, stdout: '', stderr: '')
+                  : (exitCode: 0, stdout: '$value\n', stderr: '');
+            case 'clear':
+              keyring.remove(key);
+              return (exitCode: 0, stdout: '', stderr: '');
+            default:
+              return (exitCode: 2, stdout: '', stderr: 'bad args');
+          }
+        },
+      );
+
+      // 钥匙串里没有时读文件兜底（T07 迁移）。
+      expect(await storage.read('device_token'), 'old-file-token');
+
+      await storage.write('device_token', 'new-token');
+      expect(keyring['device_token'], 'new-token');
+      expect(await fallback.read('device_token'), isNull);
+      expect(await storage.read('device_token'), 'new-token');
+      expect(storage.backendLabel, contains('钥匙串'));
+
+      await storage.delete('device_token');
+      expect(keyring, isEmpty);
+    });
+
+    test('secret-tool 不存在时降级 0600 文件后端', () async {
+      final fallback = _MemoryStorage();
+      final storage = LinuxSecureStorage(
+        fallback: fallback,
+        runner: (args, {stdin}) async =>
+            throw const ProcessException('secret-tool', []),
+      );
+      await storage.write('device_token', 'file-token');
+      expect(await fallback.read('device_token'), 'file-token');
+      expect(await storage.read('device_token'), 'file-token');
+      expect(storage.backendLabel, contains('0600'));
+    });
+
+    test('RELAYDROP_SECRET_SERVICE=off 等效开关强制文件后端', () async {
+      final fallback = _MemoryStorage();
+      var runnerCalled = false;
+      final storage = LinuxSecureStorage(
+        fallback: fallback,
+        secretServiceEnabled: false,
+        runner: (args, {stdin}) async {
+          runnerCalled = true;
+          return (exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+      await storage.write('k', 'v');
+      expect(runnerCalled, isFalse);
+      expect(await storage.read('k'), 'v');
+    });
+  });
+
+  test('fileUriToPath 解码百分号、拒绝非 file URI', () {
+    expect(
+      LinuxPortalFilePicker.fileUriToPath('file:///home/lin/a%20b.txt'),
+      '/home/lin/a b.txt',
+    );
+    expect(
+        LinuxPortalFilePicker.fileUriToPath('https://example.com/x'), isNull);
+  });
+
+  group('假 D-Bus 总线', () {
+    late DBusServer server;
+    late DBusAddress address;
+    final clients = <DBusClient>[];
+
+    DBusClient newClient() {
+      final client = DBusClient(address);
+      clients.add(client);
+      return client;
+    }
+
+    setUp(() async {
+      server = DBusServer();
+      address = await server
+          .listenAddress(DBusAddress.unix(dir: Directory.systemTemp));
+    });
+
+    tearDown(() async {
+      for (final client in clients) {
+        await client.close();
+      }
+      clients.clear();
+      await server.close();
+    });
+
+    test('无 watcher 时托盘降级：isSupported=false 且 show 不抛错', () async {
+      final tray = LinuxTray(bus: LinuxDBus(newClient()));
+      await tray.show(tooltip: 'RelayDrop');
+      expect(tray.isSupported, isFalse);
+      await tray.dispose();
+    });
+
+    test('有 watcher 时托盘注册、菜单与点击事件通', () async {
+      // 假 watcher。
+      final watcherClient = newClient();
+      final watcher = _FakeWatcher();
+      await watcherClient.registerObject(watcher);
+      await watcherClient.requestName('org.kde.StatusNotifierWatcher');
+
+      final tray = LinuxTray(bus: LinuxDBus(newClient()));
+      final menuClicks = <String>[];
+      final iconClicks = <void>[];
+      tray.onMenuItemSelected.listen(menuClicks.add);
+      tray.onClicked.listen(iconClicks.add);
+
+      await tray.show(
+        tooltip: 'RelayDrop · 2 个文件待接收',
+        menu: const [
+          TrayMenuItem(id: 'open', label: '打开 RelayDrop'),
+          TrayMenuItem(id: 'inbox', label: '收件箱（2 待接收）'),
+          TrayMenuItem(id: 'separator', label: '-'),
+          TrayMenuItem(id: 'quit', label: '退出'),
+        ],
+      );
+      expect(tray.isSupported, isTrue);
+      expect(watcher.registeredServices, hasLength(1));
+      final service = watcher.registeredServices.single;
+      expect(service, startsWith('org.kde.StatusNotifierItem-'));
+
+      // host 侧读属性、拉菜单、点菜单项、点图标。
+      final host = newClient();
+      final item = DBusRemoteObject(
+        host,
+        name: service,
+        path: DBusObjectPath('/StatusNotifierItem'),
+      );
+      final properties =
+          await item.getAllProperties('org.kde.StatusNotifierItem');
+      expect(properties['Id']!.asString(), 'relaydrop');
+      expect(properties['Title']!.asString(), contains('2 个文件'));
+      expect(properties['Menu']!.asObjectPath().value, '/MenuBar');
+
+      final menu = DBusRemoteObject(
+        host,
+        name: service,
+        path: DBusObjectPath('/MenuBar'),
+      );
+      final layout = await menu.callMethod(
+        'com.canonical.dbusmenu',
+        'GetLayout',
+        [const DBusInt32(0), const DBusInt32(-1), DBusArray.string(const [])],
+        replySignature: DBusSignature('u(ia{sv}av)'),
+      );
+      final root = layout.returnValues[1].asStruct();
+      final children = root[2].asArray();
+      expect(children, hasLength(4));
+      final inboxNode = children[1].asVariant().asStruct();
+      expect(
+        inboxNode[1].asStringVariantDict()['label']!.asString(),
+        contains('收件箱'),
+      );
+
+      await menu.callMethod('com.canonical.dbusmenu', 'Event', [
+        const DBusInt32(2),
+        const DBusString('clicked'),
+        DBusVariant(const DBusString('')),
+        const DBusUint32(0),
+      ]);
+      await item.callMethod('org.kde.StatusNotifierItem', 'Activate',
+          [const DBusInt32(0), const DBusInt32(0)]);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(menuClicks, ['inbox']);
+      expect(iconClicks, hasLength(1));
+
+      await tray.dispose();
+    });
+
+    test('通知：发送带 default 动作、点击回传 payload', () async {
+      final serviceClient = newClient();
+      final notifications = _FakeNotifications();
+      await serviceClient.registerObject(notifications);
+      await serviceClient.requestName('org.freedesktop.Notifications');
+
+      final notifier = LinuxNotifier(bus: LinuxDBus(newClient()));
+      expect(await notifier.probe(), isTrue);
+      final taps = <String>[];
+      notifier.onTap.listen(taps.add);
+
+      await notifier.show(const NotificationRequest(
+        id: 'inbox-pending',
+        title: '有新文件待接收',
+        body: '收件箱里有 1 个文件等待接收',
+        payload: 'inbox',
+      ));
+      expect(notifications.lastNotify, isNotNull);
+      final args = notifications.lastNotify!;
+      expect(args[0].asString(), 'RelayDrop');
+      expect(args[3].asString(), '有新文件待接收');
+      expect(args[5].asStringArray(), contains('default'));
+
+      await notifications.emitSignal('org.freedesktop.Notifications',
+          'ActionInvoked', [const DBusUint32(42), const DBusString('default')]);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(taps, ['inbox']);
+      await notifier.dispose();
+    });
+
+    test('无通知服务时降级不抛错', () async {
+      final notifier = LinuxNotifier(bus: LinuxDBus(newClient()));
+      expect(await notifier.probe(), isFalse);
+      await notifier.show(
+        const NotificationRequest(id: 'x', title: 't', body: 'b'),
+      );
+      await notifier.dispose();
+    });
+
+    test('portal 选文件：Response 的 URI 转成本地文件源', () async {
+      final tempFile = File(
+        '${Directory.systemTemp.path}/relaydrop-portal-test.txt',
+      );
+      await tempFile.writeAsString('hello');
+      addTearDown(() async {
+        if (await tempFile.exists()) await tempFile.delete();
+      });
+
+      final portalClient = newClient();
+      final portal = _FakePortal(
+        busClient: portalClient,
+        uris: ['file://${tempFile.path}'],
+      );
+      await portalClient.registerObject(portal);
+      await portalClient.requestName('org.freedesktop.portal.Desktop');
+
+      final picker = LinuxPortalFilePicker(
+        fallback: _UnusedPicker(),
+        bus: LinuxDBus(newClient()),
+      );
+      final picked = await picker.pickFiles();
+      expect(picked, hasLength(1));
+      expect(picked.single.name, 'relaydrop-portal-test.txt');
+      expect(picked.single.size, 5);
+      // LocalFileSource 同时满足发送流程的接口形状。
+      expect(picked.single, isA<LocalFileSource>());
+    });
+
+    test('portal 不可用时降级到 fallback 选择器', () async {
+      var fallbackUsed = false;
+      final picker = LinuxPortalFilePicker(
+        fallback: _CallbackPicker(() async {
+          fallbackUsed = true;
+          return const [];
+        }),
+        bus: LinuxDBus(newClient()),
+      );
+      expect(await picker.pickFiles(), isEmpty);
+      expect(fallbackUsed, isTrue);
+    });
+  });
+}
+
+final class _MemoryStorage implements SecureStorage {
+  _MemoryStorage([Map<String, String>? initial]) : values = {...?initial};
+
+  final Map<String, String> values;
+
+  @override
+  Future<String?> read(String key) async => values[key];
+
+  @override
+  Future<void> write(String key, String value) async => values[key] = value;
+
+  @override
+  Future<void> delete(String key) async => values.remove(key);
+}
+
+final class _UnusedPicker implements FilePicker {
+  @override
+  Future<List<FileSource>> pickFiles({bool allowMultiple = true}) {
+    throw StateError('不应降级到 fallback');
+  }
+}
+
+final class _CallbackPicker implements FilePicker {
+  _CallbackPicker(this._callback);
+
+  final Future<List<FileSource>> Function() _callback;
+
+  @override
+  Future<List<FileSource>> pickFiles({bool allowMultiple = true}) =>
+      _callback();
+}
+
+final class _FakeWatcher extends DBusObject {
+  _FakeWatcher() : super(DBusObjectPath('/StatusNotifierWatcher'));
+
+  final List<String> registeredServices = [];
+
+  @override
+  Future<DBusMethodResponse> handleMethodCall(DBusMethodCall methodCall) async {
+    if (methodCall.name == 'RegisterStatusNotifierItem') {
+      registeredServices.add(methodCall.values[0].asString());
+      return DBusMethodSuccessResponse();
+    }
+    return DBusMethodErrorResponse.unknownMethod();
+  }
+}
+
+final class _FakeNotifications extends DBusObject {
+  _FakeNotifications()
+      : super(DBusObjectPath('/org/freedesktop/Notifications'));
+
+  List<DBusValue>? lastNotify;
+
+  @override
+  Future<DBusMethodResponse> handleMethodCall(DBusMethodCall methodCall) async {
+    switch (methodCall.name) {
+      case 'GetCapabilities':
+        return DBusMethodSuccessResponse([
+          DBusArray.string(const ['actions', 'body']),
+        ]);
+      case 'Notify':
+        lastNotify = methodCall.values;
+        return DBusMethodSuccessResponse([const DBusUint32(42)]);
+      case 'CloseNotification':
+        return DBusMethodSuccessResponse();
+      default:
+        return DBusMethodErrorResponse.unknownMethod();
+    }
+  }
+}
+
+final class _FakePortal extends DBusObject {
+  _FakePortal({required this.busClient, required this.uris})
+      : super(DBusObjectPath('/org/freedesktop/portal/desktop'));
+
+  final DBusClient busClient;
+  final List<String> uris;
+
+  @override
+  Future<DBusMethodResponse> handleMethodCall(DBusMethodCall methodCall) async {
+    if (methodCall.name != 'OpenFile') {
+      return DBusMethodErrorResponse.unknownMethod();
+    }
+    final options = methodCall.values[2].asStringVariantDict();
+    final token = options['handle_token']!.asString();
+    final sender = methodCall.sender!.substring(1).replaceAll('.', '_');
+    final requestPath =
+        '/org/freedesktop/portal/desktop/request/$sender/$token';
+    // 模拟用户选完文件：异步发 Response 信号。
+    scheduleMicrotask(() async {
+      await busClient.emitSignal(
+        path: DBusObjectPath(requestPath),
+        interface: 'org.freedesktop.portal.Request',
+        name: 'Response',
+        values: [
+          const DBusUint32(0),
+          DBusDict.stringVariant({
+            'uris': DBusArray.string(uris),
+          }),
+        ],
+      );
+    });
+    return DBusMethodSuccessResponse([DBusObjectPath(requestPath)]);
+  }
+}

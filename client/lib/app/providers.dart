@@ -11,7 +11,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:core_domain/core_domain.dart';
-import 'package:core_protocol/core_protocol.dart' as protocol;
 import 'package:core_transfer/core_transfer.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
@@ -20,30 +19,196 @@ import 'package:material_ui/material_ui.dart';
 // 本文件用的是后者，故隐藏前者。
 import 'package:platform_api/platform_api.dart'
     hide Notifier, FileSource, MemoryFileSource;
+import 'package:platform_api/platform_api.dart' as platform_api show Notifier;
 
 import '../data/error_messages.dart';
 import '../data/relaydrop_service.dart';
 import '../data/session_store.dart';
 import '../platform/default_platform.dart';
+import '../platform/linux/linux_platform.dart';
 import '../platform/local_files.dart';
 import '../platform/transfer_runner.dart';
 
 /// 全局导航键：通用文件选择器靠它拿到 context 弹路径填写框。
 final appNavigatorKey = GlobalKey<NavigatorState>();
 
-// ---- 平台能力注入（通用默认实现，T08/T09 替换） ----
+// ---- 平台能力注入 ----
+// T09：Linux 用 platform/linux/ 的实现（portal 选文件、
+// Secret Service token、托盘/通知/自启）；其他平台保持 T07
+// 通用实现与无操作降级，T08 再换 Android 实现。
 
-final filePickerProvider = Provider<FilePicker>(
-  (ref) => PathEntryFilePicker(appNavigatorKey),
+bool get _isLinux => Platform.isLinux;
+
+final filePickerProvider = Provider<FilePicker>((ref) {
+  final fallback = PathEntryFilePicker(appNavigatorKey);
+  return _isLinux ? LinuxPortalFilePicker(fallback: fallback) : fallback;
+});
+
+/// Linux 安全存储实例（设置页展示实际后端用）；非 Linux 为 null。
+final linuxSecureStorageProvider = Provider<LinuxSecureStorage?>(
+  (ref) => _isLinux
+      ? LinuxSecureStorage(
+          fallback: FileSecureStorage(
+            directoryResolver: defaultSecureStorageDirectory,
+          ),
+        )
+      : null,
 );
 
 final secureStorageProvider = Provider<SecureStorage>(
-  (ref) => FileSecureStorage(directoryResolver: defaultSecureStorageDirectory),
+  (ref) =>
+      ref.watch(linuxSecureStorageProvider) ??
+      FileSecureStorage(directoryResolver: defaultSecureStorageDirectory),
 );
 
-/// 接收文件默认目录解析器（测试可覆盖为临时目录）。
-final downloadDirectoryProvider =
-    Provider<Future<Directory> Function()>((ref) => defaultDownloadDirectory);
+/// Linux 桌面设置存储（接收目录、关窗到托盘）；非 Linux 为 null。
+final linuxSettingsStoreProvider = Provider<LinuxSettingsStore?>(
+  (ref) => _isLinux ? LinuxSettingsStore() : null,
+);
+
+/// 接收文件目录解析器（测试可覆盖为临时目录）。
+/// Linux 上优先用户在设置里选的目录，否则默认下载目录/RelayDrop。
+final downloadDirectoryProvider = Provider<Future<Directory> Function()>((ref) {
+  final store = ref.watch(linuxSettingsStoreProvider);
+  if (store == null) return defaultDownloadDirectory;
+  return () async {
+    final settings = await store.load();
+    final custom = settings.downloadDirectoryPath;
+    if (custom != null) return Directory(custom);
+    return defaultDownloadDirectory();
+  };
+});
+
+final trayProvider = Provider<Tray>(
+  (ref) => _isLinux ? LinuxTray() : const UnsupportedTray(),
+);
+
+final desktopNotifierProvider = Provider<platform_api.Notifier>(
+  (ref) => _isLinux ? LinuxNotifier() : const UnsupportedNotifier(),
+);
+
+final autostartProvider = Provider<Autostart>(
+  (ref) => _isLinux ? LinuxAutostart() : const UnsupportedAutostart(),
+);
+
+/// Linux 桌面集成（托盘/通知/拖拽/窗口 glue）；非 Linux 为 null。
+/// app.dart 监听本 provider 以确保启动时完成探测与托盘注册。
+final linuxIntegrationProvider = Provider<LinuxDesktopIntegration?>((ref) {
+  if (!_isLinux) return null;
+  final integration = LinuxDesktopIntegration(
+    tray: ref.watch(trayProvider) as LinuxTray,
+    notifier: ref.watch(desktopNotifierProvider) as LinuxNotifier,
+    window: LinuxWindowController(),
+    settings: ref.watch(linuxSettingsStoreProvider)!,
+    onOpenHome: () => ref.read(navIndexProvider.notifier).select(0),
+    onOpenInbox: () => ref.read(navIndexProvider.notifier).select(2),
+    onOpenSent: () => ref.read(navIndexProvider.notifier).select(3),
+    onFilesDropped: (paths) => unawaited(_handleDroppedFiles(ref, paths)),
+  );
+  ref.onDispose(() => unawaited(integration.dispose()));
+  unawaited(integration.start());
+  return integration;
+});
+
+/// 拖拽文件到窗口：加入发送列表并跳发送页（未绑定时忽略，
+/// 发送状态在未绑定时会被重置，留着也没用）。
+Future<void> _handleDroppedFiles(Ref ref, List<String> paths) async {
+  if (ref.read(sessionProvider).value?.isBound != true) return;
+  final files = <FileSource>[];
+  for (final path in paths) {
+    try {
+      files.add(await LocalFileSource.fromPath(path));
+    } catch (_) {
+      // 拖入的是目录或已删除文件：跳过。
+    }
+  }
+  if (files.isEmpty) return;
+  ref.read(sendProvider.notifier).addFiles(files);
+  ref.read(navIndexProvider.notifier).select(1);
+}
+
+/// Linux 桌面设置页状态：接收目录、关窗到托盘、开机自启。
+final class LinuxDesktopUiState {
+  const LinuxDesktopUiState({
+    this.settings = const LinuxDesktopSettings(),
+    this.autostartEnabled = false,
+    this.loaded = false,
+  });
+
+  final LinuxDesktopSettings settings;
+  final bool autostartEnabled;
+  final bool loaded;
+}
+
+final linuxDesktopUiProvider =
+    NotifierProvider<LinuxDesktopUiNotifier, LinuxDesktopUiState>(
+  LinuxDesktopUiNotifier.new,
+);
+
+final class LinuxDesktopUiNotifier extends Notifier<LinuxDesktopUiState> {
+  @override
+  LinuxDesktopUiState build() {
+    if (_isLinux) scheduleMicrotask(() => unawaited(_load()));
+    return const LinuxDesktopUiState();
+  }
+
+  Future<void> _load() async {
+    final store = ref.read(linuxSettingsStoreProvider);
+    if (store == null) return;
+    final settings = await store.load();
+    final autostart = await ref.read(autostartProvider).isEnabled();
+    state = LinuxDesktopUiState(
+      settings: settings,
+      autostartEnabled: autostart,
+      loaded: true,
+    );
+  }
+
+  Future<void> setDownloadDirectory(String? path) async {
+    final store = ref.read(linuxSettingsStoreProvider);
+    if (store == null) return;
+    final settings = await store.update(
+      (current) => path == null
+          ? current.copyWith(clearDownloadDirectory: true)
+          : current.copyWith(downloadDirectoryPath: path),
+    );
+    state = LinuxDesktopUiState(
+      settings: settings,
+      autostartEnabled: state.autostartEnabled,
+      loaded: true,
+    );
+  }
+
+  /// 弹 portal 目录选择器选接收目录；取消则不变。
+  Future<void> pickDownloadDirectory() async {
+    final picker = ref.read(filePickerProvider);
+    if (picker is! LinuxPortalFilePicker) return;
+    final path = await picker.pickDirectory();
+    if (path != null) await setDownloadDirectory(path);
+  }
+
+  Future<void> setCloseToTray(bool enabled) async {
+    final store = ref.read(linuxSettingsStoreProvider);
+    if (store == null) return;
+    final settings =
+        await store.update((c) => c.copyWith(closeToTray: enabled));
+    state = LinuxDesktopUiState(
+      settings: settings,
+      autostartEnabled: state.autostartEnabled,
+      loaded: true,
+    );
+    await ref.read(linuxIntegrationProvider)?.applyCloseToTrayPolicy();
+  }
+
+  Future<void> setAutostart(bool enabled) async {
+    await ref.read(autostartProvider).setEnabled(enabled);
+    state = LinuxDesktopUiState(
+      settings: state.settings,
+      autostartEnabled: await ref.read(autostartProvider).isEnabled(),
+      loaded: true,
+    );
+  }
+}
 
 /// 传输执行层（生产为 isolate 版；测试可覆盖为进程内版）。
 final transferRunnerProvider = Provider<TransferRunner>((ref) {
@@ -110,7 +275,6 @@ final class SessionState {
     this.serverInfo,
     this.offline = false,
     this.notice,
-    this.realtimeConnected = false,
   });
 
   final BindingInfo? binding;
@@ -122,10 +286,6 @@ final class SessionState {
   /// 一次性提示（如凭证失效原因），绑定页展示。
   final String? notice;
 
-  /// WebSocket 事件通道是否已连接（T10）。未连接时靠心跳轮询兜底，
-  /// 功能不缺失，只是新文件提示延迟到下个心跳周期。
-  final bool realtimeConnected;
-
   bool get isBound => binding != null;
 
   SessionState copyWith({
@@ -134,14 +294,12 @@ final class SessionState {
     bool? offline,
     String? notice,
     bool clearNotice = false,
-    bool? realtimeConnected,
   }) {
     return SessionState(
       binding: binding ?? this.binding,
       serverInfo: serverInfo ?? this.serverInfo,
       offline: offline ?? this.offline,
       notice: clearNotice ? null : (notice ?? this.notice),
-      realtimeConnected: realtimeConnected ?? this.realtimeConnected,
     );
   }
 }
@@ -151,27 +309,17 @@ final sessionProvider =
 
 final class SessionNotifier extends AsyncNotifier<SessionState> {
   Timer? _heartbeatTimer;
-  protocol.RelayDropEventClient? _eventClient;
-  bool _realtimeUnsupported = false;
-  StreamSubscription<protocol.EventConnectionState>? _eventStatesSub;
-  Timer? _eventRefreshTimer;
-  final Set<String> _pendingRefreshes = {};
 
   RelayDropService get _service => ref.read(serviceProvider);
 
   @override
   Future<SessionState> build() async {
-    ref.onDispose(() {
-      _heartbeatTimer?.cancel();
-      _eventRefreshTimer?.cancel();
-      unawaited(_stopEvents());
-    });
+    ref.onDispose(() => _heartbeatTimer?.cancel());
     final binding = await _service.restore();
     if (binding == null) {
       return SessionState(notice: _service.restoreNotice);
     }
     _startHeartbeat();
-    _startEvents();
     return SessionState(
       binding: binding,
       serverInfo: _service.serverInfo,
@@ -190,31 +338,24 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
     if (!_service.isBound) return;
     try {
       final result = await _service.heartbeat();
-      if (_eventClient == null && !_realtimeUnsupported) {
-        // 离线恢复后 server-info 可能还没拉到：补拉并启动推送订阅。
-        if (_service.serverInfo == null) {
-          try {
-            await _service.refreshServerInfo();
-          } catch (_) {
-            // 拉不到就继续轮询，下个心跳再试。
-          }
-        }
-        _startEvents();
-      }
       final pending = ref.read(inboxPendingCountProvider);
       ref
           .read(inboxPendingCountProvider.notifier)
           .set(result.inboxPendingCount);
+      // T09：托盘计数 + 待接收数增加时发桌面通知（非 Linux 无操作）。
+      final integration = ref.read(linuxIntegrationProvider);
+      if (integration != null) {
+        unawaited(integration.updatePendingCount(result.inboxPendingCount));
+        if (result.inboxPendingCount > pending) {
+          unawaited(integration.notifyNewFiles(result.inboxPendingCount));
+        }
+      }
       final current = state.value;
       if (current != null && current.offline) {
         state = AsyncData(current.copyWith(offline: false));
         await refreshAll();
-      } else if (_eventClient?.isConnected != true) {
-        // 轮询兜底（T10）：WebSocket 未连接（服务端不支持/断线退避中）
-        // 时，每个心跳周期全量刷新，保证新文件与设备状态最终可见。
-        await refreshAll();
       } else if (result.inboxPendingCount != pending) {
-        // 已连接但待收数对不上（疑似漏事件）：刷新收件箱对账。
+        // 待收数变化（新文件到达/他处已处理）：刷新收件箱。
         await ref.read(inboxProvider.notifier).refresh();
       }
     } catch (error) {
@@ -243,13 +384,11 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
       SessionState(binding: binding, serverInfo: _service.serverInfo),
     );
     _startHeartbeat();
-    _startEvents();
     await refreshAll();
   }
 
   /// 解绑本机。服务器不可达时抛错，UI 可询问是否只清本地。
   Future<void> unbind({bool localOnly = false}) async {
-    await _stopEvents();
     await _service.unbind(localOnly: localOnly);
     _heartbeatTimer?.cancel();
     ref.read(inboxPendingCountProvider.notifier).set(0);
@@ -261,93 +400,11 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
     final current = state.value;
     if (current == null || !current.isBound) return;
     _heartbeatTimer?.cancel();
-    await _stopEvents();
     await _service.clearLocalSession();
     ref.read(inboxPendingCountProvider.notifier).set(0);
     state = const AsyncData(
       SessionState(notice: '本机凭证已失效（可能已被解绑），请重新绑定。'),
     );
-  }
-
-  // ---- WebSocket 事件订阅（T10） ----
-  // 事件只做提示：收到事件后刷新对应列表，权威状态以 REST 为准；
-  // 连接建立/重连/丢帧时全量对账。刷新做 300ms 合并，
-  // 避免事件突发时连环请求。
-
-  void _startEvents() {
-    _realtimeUnsupported = false;
-    unawaited(_stopEvents());
-    final client = _service.createEventClient(
-      onEvent: _onRealtimeEvent,
-      onReconcile: (_) async => _scheduleRefresh({'devices', 'inbox', 'sent'}),
-    );
-    _eventClient = client;
-    if (client == null) {
-      // 服务端不支持推送时不再重试（信息未知时心跳会再试）；
-      // 无论哪种都由心跳轮询兜底。
-      _realtimeUnsupported = _service.serverInfo?.websocketEnabled == false;
-      return;
-    }
-    _eventStatesSub = client.states.listen((connectionState) {
-      final current = state.value;
-      if (current == null) return;
-      final connected =
-          connectionState == protocol.EventConnectionState.connected;
-      if (current.realtimeConnected != connected) {
-        state = AsyncData(current.copyWith(realtimeConnected: connected));
-      }
-    });
-    client.start();
-  }
-
-  Future<void> _stopEvents() async {
-    // 先同步捕获并摘除引用：_startEvents 会紧接着装新客户端，
-    // 本函数的 await 之后不能误停新客户端。
-    final client = _eventClient;
-    _eventClient = null;
-    final sub = _eventStatesSub;
-    _eventStatesSub = null;
-    _eventRefreshTimer?.cancel();
-    _eventRefreshTimer = null;
-    _pendingRefreshes.clear();
-    await sub?.cancel();
-    await client?.stop();
-  }
-
-  void _onRealtimeEvent(protocol.RelayDropEvent event) {
-    switch (event.type) {
-      case protocol.RelayDropEventType.transferReady:
-        _scheduleRefresh({'inbox'});
-      case protocol.RelayDropEventType.transferUpdated:
-      case protocol.RelayDropEventType.transferFinished:
-        _scheduleRefresh({'inbox', 'sent'});
-      case protocol.RelayDropEventType.deviceOnline:
-      case protocol.RelayDropEventType.deviceOffline:
-        _scheduleRefresh({'devices'});
-      case protocol.RelayDropEventType.deviceRevoked:
-        // 解绑会取消涉及该设备的未完成传输，全部刷新。
-        _scheduleRefresh({'devices', 'inbox', 'sent'});
-      default:
-        break; // hello/pong/未知事件不直接刷新（hello 走对账回调）
-    }
-  }
-
-  void _scheduleRefresh(Set<String> targets) {
-    _pendingRefreshes.addAll(targets);
-    _eventRefreshTimer?.cancel();
-    _eventRefreshTimer = Timer(const Duration(milliseconds: 300), () {
-      final pending = Set<String>.of(_pendingRefreshes);
-      _pendingRefreshes.clear();
-      if (pending.contains('devices')) {
-        unawaited(ref.read(devicesProvider.notifier).refresh());
-      }
-      if (pending.contains('inbox')) {
-        unawaited(ref.read(inboxProvider.notifier).refresh());
-      }
-      if (pending.contains('sent')) {
-        unawaited(ref.read(sentProvider.notifier).refresh());
-      }
-    });
   }
 
   /// 刷新全部数据页（绑定成功、离线恢复后调用）。
@@ -395,7 +452,6 @@ final class ListPageState<T> {
 abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
   List<T> _items = const [];
   bool _loading = false;
-  bool _refreshQueued = false;
   String? _errorMessage;
   bool _hasLoaded = false;
   String? _loadedBindingId;
@@ -429,12 +485,7 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
 
   Future<void> refresh() async {
     final service = ref.read(serviceProvider);
-    if (!service.isBound) return;
-    if (_loading) {
-      // 刷新进行中又收到事件：排队再刷一次，避免漏掉最新状态。
-      _refreshQueued = true;
-      return;
-    }
+    if (!service.isBound || _loading) return;
     _loading = true;
     state = _snapshot();
     try {
@@ -448,10 +499,6 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
     } finally {
       _loading = false;
       state = _snapshot();
-      if (_refreshQueued) {
-        _refreshQueued = false;
-        scheduleMicrotask(() => unawaited(refresh()));
-      }
     }
   }
 }
@@ -487,9 +534,13 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
   @override
   void onLoaded(List<Transfer> items) {
     final ready = items.where((t) => t.status == TransferStatus.ready).length;
-    scheduleMicrotask(
-      () => ref.read(inboxPendingCountProvider.notifier).set(ready),
-    );
+    scheduleMicrotask(() {
+      ref.read(inboxPendingCountProvider.notifier).set(ready);
+      final integration = ref.read(linuxIntegrationProvider);
+      if (integration != null) {
+        unawaited(integration.updatePendingCount(ready));
+      }
+    });
   }
 
   /// 拒收（仅 ready）：成功后刷新收件箱与角标。
@@ -524,6 +575,12 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
             },
           );
       progressNotifier.remove(transfer.id);
+      final integration = ref.read(linuxIntegrationProvider);
+      if (integration != null) {
+        unawaited(integration.notifyDownloadCompleted(
+          '已保存 ${outcome.savedFileNames.join('、')} 到 ${outcome.directoryPath}',
+        ));
+      }
       await refresh();
       return outcome;
     } catch (error) {
@@ -806,6 +863,10 @@ final class SendNotifier extends Notifier<SendState> {
         phase: TransferPhase.completed,
         clearResume: true,
       );
+      final integration = ref.read(linuxIntegrationProvider);
+      if (integration != null) {
+        unawaited(integration.notifySendCompleted());
+      }
       await ref.read(sentProvider.notifier).refresh();
     } catch (error) {
       final cancelled = error is TransferCancelledException;

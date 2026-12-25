@@ -14,6 +14,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/providers.dart';
 import '../../shared/format.dart';
 import '../../shared/platform_icon.dart';
+import '../sent/sent_page.dart';
 
 class SendPage extends ConsumerStatefulWidget {
   const SendPage({super.key});
@@ -42,6 +43,12 @@ class _SendPageState extends ConsumerState<SendPage> {
         devices.where((d) => d.id == send.recipientDeviceId).toList();
     final recipient = matching.isEmpty ? null : matching.first;
     final isResume = send.resumeTransferId != null && !send.done;
+    // 发送成功后附言一并清空，下一次发送不带旧附言。
+    ref.listen(sendProvider.select((s) => s.done), (previous, next) {
+      if (next && _messageController.text.isNotEmpty) {
+        _messageController.clear();
+      }
+    });
 
     return ListView(
       padding: const EdgeInsets.all(RdSpacing.md),
@@ -50,7 +57,30 @@ class _SendPageState extends ConsumerState<SendPage> {
           WarningBanner(message: send.pendingNotice!, icon: Icons.history),
           const SizedBox(height: RdSpacing.md),
         ],
-        Text('发送到', style: theme.textTheme.titleMedium),
+        Row(
+          children: [
+            Expanded(
+              child: Text('发送到', style: theme.textTheme.titleMedium),
+            ),
+            TextButton.icon(
+              onPressed: () {
+                unawaited(ref.read(sentProvider.notifier).refresh());
+                unawaited(
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => Scaffold(
+                        appBar: AppBar(title: const Text('发件箱')),
+                        body: const SentPage(),
+                      ),
+                    ),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.outbox_outlined),
+              label: const Text('发件箱'),
+            ),
+          ],
+        ),
         const SizedBox(height: RdSpacing.sm),
         if (devicesState.loading && !devicesState.hasLoaded)
           const Padding(
@@ -141,13 +171,19 @@ class _SendPageState extends ConsumerState<SendPage> {
           WarningBanner(message: send.errorMessage!, icon: Icons.error_outline),
           const SizedBox(height: RdSpacing.md),
         ],
-        if (send.progress != null) ...[
+        if (send.successMessage != null) ...[
+          WarningBanner(
+            message: send.successMessage!,
+            icon: Icons.check_circle_outline,
+          ),
+          const SizedBox(height: RdSpacing.md),
+        ],
+        if (send.progress != null && !send.done) ...[
           TransferProgressBar(
             progress: send.progress,
-            label: send.done
-                ? '已发送到 ${recipient?.name ?? '目标设备'}，等待对方接收'
-                : '${send.phase == null ? '正在发送' : transferPhaseLabel(send.phase!)}'
-                    '${recipient == null ? '' : '到 ${recipient.name}'}',
+            label:
+                '${send.phase == null ? '正在发送' : transferPhaseLabel(send.phase!)}'
+                '${recipient == null ? '' : '到 ${recipient.name}'}',
             detailLabel:
                 '${formatBytes((send.totalSize * (send.progress ?? 0)).round())} / ${formatBytes(send.totalSize)}',
           ),

@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../features/binding/binding_page.dart';
 import 'providers.dart';
+import 'system_accent.dart';
 import 'shell.dart';
 
 class RelayDropApp extends ConsumerWidget {
@@ -24,12 +25,16 @@ class RelayDropApp extends ConsumerWidget {
     // 非 Android 时 provider 为 null，无副作用。
     ref.watch(androidIntegrationProvider);
     final session = ref.watch(sessionProvider);
+    final seed = effectiveSeedColor(
+      followSystem: ref.watch(followSystemColorProvider),
+      systemAccent: ref.watch(systemAccentColorProvider).value,
+    );
     return MaterialApp(
       title: 'RelayDrop',
       debugShowCheckedModeBanner: false,
       navigatorKey: appNavigatorKey,
-      theme: RdTheme.light(),
-      darkTheme: RdTheme.dark(),
+      theme: RdTheme.light(seedColor: seed),
+      darkTheme: RdTheme.dark(seedColor: seed),
       themeMode: ref.watch(themeModeProvider),
       home: session.when(
         loading: () => const Scaffold(

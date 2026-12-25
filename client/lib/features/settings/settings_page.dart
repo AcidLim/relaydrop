@@ -23,6 +23,7 @@ class SettingsPage extends ConsumerWidget {
     final binding = session?.binding;
     final serverInfo = session?.serverInfo;
     final themeMode = ref.watch(themeModeProvider);
+    final followSystemColor = ref.watch(followSystemColorProvider);
 
     return ListView(
       padding: const EdgeInsets.all(RdSpacing.md),
@@ -300,6 +301,15 @@ class SettingsPage extends ConsumerWidget {
           onSelectionChanged: (selected) {
             ref.read(themeModeProvider.notifier).set(selected.first);
           },
+        ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          secondary: const Icon(Icons.palette_outlined),
+          title: const Text('跟随系统主题色'),
+          subtitle: const Text('用系统强调色生成配色；关掉则用 RelayDrop 品牌色'),
+          value: followSystemColor,
+          onChanged: (value) =>
+              ref.read(followSystemColorProvider.notifier).set(value),
         ),
         const SizedBox(height: RdSpacing.lg),
         Text('关于', style: theme.textTheme.titleMedium),

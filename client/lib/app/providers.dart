@@ -30,6 +30,7 @@ import '../platform/default_platform.dart';
 import '../platform/linux/linux_platform.dart';
 import '../platform/local_files.dart';
 import '../platform/transfer_runner.dart';
+import 'system_accent.dart';
 
 /// 全局导航键：通用文件选择器靠它拿到 context 弹路径填写框。
 final appNavigatorKey = GlobalKey<NavigatorState>();
@@ -435,6 +436,24 @@ final class ThemeModeNotifier extends Notifier<ThemeMode> {
 
   void set(ThemeMode mode) => state = mode;
 }
+
+/// 是否跟随系统主题色（默认开；关掉用品牌色）。
+final followSystemColorProvider =
+    NotifierProvider<FollowSystemColorNotifier, bool>(
+  FollowSystemColorNotifier.new,
+);
+
+final class FollowSystemColorNotifier extends Notifier<bool> {
+  @override
+  bool build() => true;
+
+  void set(bool value) => state = value;
+}
+
+/// 系统强调色（Android 动态取色 / Linux 桌面强调色），取不到为 null。
+final systemAccentColorProvider = FutureProvider<Color?>(
+  (ref) => fetchSystemAccentColor(),
+);
 
 // ---- 导航 ----
 
@@ -1085,6 +1104,7 @@ final class SendState {
     this.cancelling = false,
     this.done = false,
     this.errorMessage,
+    this.successMessage,
     this.transferId,
     this.resumeTransferId,
     this.pendingNotice,
@@ -1102,6 +1122,9 @@ final class SendState {
   final bool cancelling;
   final bool done;
   final String? errorMessage;
+
+  /// 发送成功后的短暂提示（几秒后自动消失，详情看发件箱）。
+  final String? successMessage;
 
   /// 服务端传输 ID（创建后有值，失败重试靠它续传）。
   final String? transferId;
@@ -1131,11 +1154,13 @@ final class SendState {
     bool? cancelling,
     bool? done,
     String? errorMessage,
+    String? successMessage,
     String? transferId,
     String? resumeTransferId,
     String? pendingNotice,
     bool clearProgress = false,
     bool clearError = false,
+    bool clearSuccess = false,
     bool clearResume = false,
   }) {
     return SendState(
@@ -1147,6 +1172,8 @@ final class SendState {
       cancelling: cancelling ?? this.cancelling,
       done: done ?? this.done,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+      successMessage:
+          clearSuccess ? null : (successMessage ?? this.successMessage),
       transferId: transferId ?? this.transferId,
       resumeTransferId:
           clearResume ? null : (resumeTransferId ?? this.resumeTransferId),
@@ -1162,6 +1189,7 @@ final sendProvider = NotifierProvider<SendNotifier, SendState>(
 final class SendNotifier extends Notifier<SendState> {
   String? _taskId;
   bool _pendingChecked = false;
+  Timer? _successTimer;
 
   @override
   SendState build() {
@@ -1210,6 +1238,7 @@ final class SendNotifier extends Notifier<SendState> {
       recipientDeviceId: deviceId,
       done: false,
       clearError: true,
+      clearSuccess: true,
       clearResume: deviceId != state.recipientDeviceId,
     );
   }
@@ -1221,6 +1250,7 @@ final class SendNotifier extends Notifier<SendState> {
       done: false,
       clearProgress: true,
       clearError: true,
+      clearSuccess: true,
       clearResume: true,
     );
   }
@@ -1230,6 +1260,7 @@ final class SendNotifier extends Notifier<SendState> {
     state = state.copyWith(
       files: state.files.where((f) => !identical(f, file)).toList(),
       done: false,
+      clearSuccess: true,
       clearResume: true,
     );
   }
@@ -1244,6 +1275,7 @@ final class SendNotifier extends Notifier<SendState> {
     // 只认 resumeTransferId：transferId 在发送成功后仍保留，
     // 拿它续传会把已结束的传输当成功/失效，第二次发送发不出去。
     final resumeId = state.resumeTransferId;
+    _successTimer?.cancel();
     state = state.copyWith(
       sending: true,
       cancelling: false,
@@ -1251,6 +1283,7 @@ final class SendNotifier extends Notifier<SendState> {
       progress: 0,
       phase: TransferPhase.hashing,
       clearError: true,
+      clearSuccess: true,
     );
     // T08：Android 发送期间前台服务保活 + 进度通知。
     final lease =
@@ -1290,14 +1323,25 @@ final class SendNotifier extends Notifier<SendState> {
           );
         },
       );
+      // 成功即清空已选文件与进度区：状态详情去发件箱看，
+      // 发送页只留一条短暂提示，避免进度条长期占位、
+      // 也避免同一批文件被误点再发一次（Linux 本地文件此前不清）。
+      final sentFiles = state.files;
       state = state.copyWith(
         sending: false,
         cancelling: false,
         done: true,
-        progress: 1,
-        phase: TransferPhase.completed,
+        files: const [],
+        clearProgress: true,
         clearResume: true,
+        successMessage: '已发送，等待对方接收。接收状态可在右上角「发件箱」查看。',
       );
+      _successTimer?.cancel();
+      _successTimer = Timer(const Duration(seconds: 5), () {
+        if (state.done && state.successMessage != null) {
+          state = state.copyWith(done: false, clearSuccess: true);
+        }
+      });
       final integration = ref.read(linuxIntegrationProvider);
       if (integration != null) {
         unawaited(integration.notifySendCompleted());
@@ -1319,16 +1363,10 @@ final class SendNotifier extends Notifier<SendState> {
       // 不占空间、也不会留下指向已删副本的重发入口；
       // 用户自己路径的文件不在 incoming 目录，不受影响。
       final incomingCopies = [
-        for (final file in state.files)
+        for (final file in sentFiles)
           if (file is LocalFileSource && isIncomingCachePath(file.path)) file,
       ];
       if (incomingCopies.isNotEmpty) {
-        state = state.copyWith(
-          files: [
-            for (final file in state.files)
-              if (!incomingCopies.contains(file)) file,
-          ],
-        );
         for (final file in incomingCopies) {
           unawaited(
             File(file.path).delete().catchError((_) => File(file.path)),

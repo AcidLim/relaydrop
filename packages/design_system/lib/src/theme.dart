@@ -6,13 +6,16 @@ import 'package:material_ui/material_ui.dart';
 import 'tokens.dart';
 
 abstract final class RdTheme {
-  static ThemeData light() => _base(Brightness.light);
+  /// [seedColor] 为系统强调色时整套配色跟随系统；null 用品牌色。
+  static ThemeData light({Color? seedColor}) =>
+      _base(Brightness.light, seedColor);
 
-  static ThemeData dark() => _base(Brightness.dark);
+  static ThemeData dark({Color? seedColor}) =>
+      _base(Brightness.dark, seedColor);
 
-  static ThemeData _base(Brightness brightness) {
+  static ThemeData _base(Brightness brightness, Color? seedColor) {
     final scheme = ColorScheme.fromSeed(
-      seedColor: RdColors.seed,
+      seedColor: seedColor ?? RdColors.seed,
       brightness: brightness,
     );
     return ThemeData(

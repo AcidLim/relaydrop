@@ -208,6 +208,17 @@ class MainActivity : FlutterActivity() {
                         call.argument<Int>("maxAgeDays") ?: 30,
                     )
                 }
+                "getSystemAccentColor" -> {
+                    // Material You 动态取色：API 31+ 系统色板 accent1。
+                    // 旧系统返回 null，Dart 侧回退品牌色。
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        result.success(
+                            getColor(android.R.color.system_accent1_500),
+                        )
+                    } else {
+                        result.success(null)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }

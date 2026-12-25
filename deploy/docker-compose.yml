@@ -1,3 +1,56 @@
-# RelayDrop 部署占位 —— 由 T11 完成（Docker Compose、Caddy 示例、备份说明）。
-# 服务端为 Go 单二进制，目标环境：普通 Linux 服务器 / NAS（2 核 2G 绰绰有余）。
-# TODO(T11): services.relaydrop-server + 数据卷（SQLite + 文件暂存目录）
+# RelayDrop 服务端 —— Docker Compose 部署。
+#
+# 用法（在仓库根目录执行）：
+#   docker compose -f deploy/docker-compose.yml up -d --build   # 构建并启动
+#   docker compose -f deploy/docker-compose.yml run --rm relaydrop user add lin
+#                                                               # 建号（交互输密码）
+#   docker compose -f deploy/docker-compose.yml logs -f         # 看日志
+#
+# 完整说明见 docs/deploy.md。服务端本身只讲明文 HTTP，HTTPS 靠前面的
+# Caddy 等反向代理（见 deploy/Caddyfile.example），或走 Tailscale/内网。
+
+services:
+  relaydrop:
+    build:
+      # 上下文是仓库根目录，Dockerfile 在 deploy/ 下。
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: relaydrop-server:latest
+    container_name: relaydrop
+    restart: unless-stopped
+    ports:
+      # 默认只绑本机回环：适合「同机 Caddy 反代到 127.0.0.1:8080」的场景，
+      # 外网无法直连明文端口。
+      # 无域名、走 Tailscale/局域网直连时，改成下面任意一行（删掉 127.0.0.1:）：
+      #   - "8080:8080"                      # 所有网卡（注意防火墙，别裸奔公网）
+      #   - "100.x.y.z:8080:8080"            # 只绑 Tailscale 的 100.* 地址（推荐）
+      - "127.0.0.1:8080:8080"
+    environment:
+      # 全部可选，不写就用默认值。改完执行 up -d 重建容器才生效。
+      # 完整表格见 docs/deploy.md「配置项」一节。
+      RELAYDROP_SERVER_NAME: "RelayDrop"
+      # 位于可信反代（Caddy）之后时设 1，绑定限流才能拿到真实客户端 IP；
+      # 直连部署（Tailscale/内网）不要开，否则可伪造 X-Forwarded-For 绕过限流。
+      # RELAYDROP_TRUST_PROXY: "1"
+      # 限制类（整数；字节数要写全，如 10 GiB = 10737418240）：
+      # RELAYDROP_MAX_FILE_SIZE: "2147483648"        # 单文件上限，默认 2 GiB
+      # RELAYDROP_MAX_TRANSFER_SIZE: "4294967296"    # 单次传输上限，默认 4 GiB
+      # RELAYDROP_MAX_FILES_PER_TRANSFER: "100"      # 单次文件个数，默认 100
+      # RELAYDROP_STORAGE_QUOTA: "10737418240"       # 账号暂存配额，默认 10 GiB
+      # RELAYDROP_RETENTION_DAYS: "7"                # 待接收文件保留天数，默认 7
+      # RELAYDROP_UPLOAD_TIMEOUT_HOURS: "24"         # 上传未完成超时，默认 24 小时
+    volumes:
+      # 数据卷：SQLite 数据库 + 暂存文件都在 /data 里，删容器不丢数据。
+      # 备份就是备份这个卷（方法见 docs/deploy.md「备份与恢复」）。
+      - relaydrop-data:/data
+    # 健康检查已写在镜像里（wget /api/v1/server-info），这里不用重复。
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  relaydrop-data:

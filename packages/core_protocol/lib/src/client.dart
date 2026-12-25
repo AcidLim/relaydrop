@@ -71,8 +71,8 @@ class ContentRange {
   /// 解析 `bytes <start>-<end>/<size|*>`；不合格式返回 null。
   static ContentRange? parse(String? value) {
     if (value == null) return null;
-    final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+|\*)$')
-        .firstMatch(value.trim());
+    final match =
+        RegExp(r'^bytes (\d+)-(\d+)/(\d+|\*)$').firstMatch(value.trim());
     if (match == null) return null;
     return ContentRange(
       start: int.parse(match.group(1)!),
@@ -99,10 +99,10 @@ class RelayDropClient {
     http.Client? httpClient,
     this.protocolVersion = '1.1',
     this.requestTimeout = const Duration(seconds: 30),
-  }) : _apiBase = _normalizeBase(baseUri),
-       _deviceToken = deviceToken,
-       _http = httpClient ?? http.Client(),
-       _ownsHttpClient = httpClient == null;
+  })  : _apiBase = _normalizeBase(baseUri),
+        _deviceToken = deviceToken,
+        _http = httpClient ?? http.Client(),
+        _ownsHttpClient = httpClient == null;
 
   /// 本客户端声明的协议版本（`X-RelayDrop-Protocol` 头，protocol.md §9）。
   final String protocolVersion;
@@ -123,9 +123,9 @@ class RelayDropClient {
   /// http→ws、https→wss，保留反代路径前缀。
   /// 是否可用以 server-info 的 features.websocket 为准。
   Uri get webSocketUri => _apiBase.replace(
-    scheme: _apiBase.scheme == 'https' ? 'wss' : 'ws',
-    path: '${_apiBase.path}/ws',
-  );
+        scheme: _apiBase.scheme == 'https' ? 'wss' : 'ws',
+        path: '${_apiBase.path}/ws',
+      );
 
   /// 建立 WebSocket 连接所需的请求头（鉴权与 REST 一致，
   /// 走 Authorization 头而非 query，避免 token 进日志）。
@@ -158,11 +158,11 @@ class RelayDropClient {
   }
 
   Map<String, String> _headers({bool authenticated = true}) => {
-    'Accept': 'application/json',
-    'X-RelayDrop-Protocol': protocolVersion,
-    if (authenticated && _deviceToken != null)
-      'Authorization': 'Bearer $_deviceToken',
-  };
+        'Accept': 'application/json',
+        'X-RelayDrop-Protocol': protocolVersion,
+        if (authenticated && _deviceToken != null)
+          'Authorization': 'Bearer $_deviceToken',
+      };
 
   // ---------------------------------------------------------------------
   // 服务器信息与认证
@@ -218,7 +218,11 @@ class RelayDropClient {
 
   /// `POST /devices/me/heartbeat`（protocol.md §3.3）。
   Future<HeartbeatResult> heartbeat() async {
-    final json = await _sendJson('POST', '/devices/me/heartbeat');
+    final json = await _sendJson(
+      'POST',
+      '/devices/me/heartbeat',
+      retryable: true,
+    );
     return _decode(() => HeartbeatResult.fromJson(json));
   }
 
@@ -246,10 +250,17 @@ class RelayDropClient {
     String? message,
     int? preferredChunkSize,
     TransferType type = TransferType.files,
+    String? idempotencyKey,
   }) async {
     final json = await _sendJson(
       'POST',
       '/transfers',
+      // 带幂等键（protocol §5.1）时重试安全：服务端返回已有传输，
+      // 不重复预留配额。无键时不重试，避免建出两笔。
+      retryable: idempotencyKey != null,
+      extraHeaders: {
+        if (idempotencyKey != null) 'Idempotency-Key': idempotencyKey,
+      },
       body: {
         'recipient_device_id': recipientDeviceId,
         'type': type.wireName,
@@ -316,9 +327,11 @@ class RelayDropClient {
       _transferAction(transferId, 'ack');
 
   Future<Transfer> _transferAction(String transferId, String action) async {
+    // 状态动作均幂等（protocol §6.1），传输错误可安全重试一次。
     final json = await _sendJson(
       'POST',
       '/transfers/${Uri.encodeComponent(transferId)}/$action',
+      retryable: true,
     );
     return _decode(() => Transfer.fromJson(json));
   }
@@ -352,20 +365,19 @@ class RelayDropClient {
     required List<int> bytes,
     required String chunkSha256,
   }) async {
-    final request =
-        http.Request(
-            'PUT',
-            _uri(
-              '/transfers/${Uri.encodeComponent(transferId)}'
-              '/files/${Uri.encodeComponent(fileId)}/chunks/$index',
-            ),
-          )
-          ..headers.addAll({
-            ..._headers(),
-            'Content-Type': 'application/octet-stream',
-            'X-Chunk-Sha256': chunkSha256,
-          })
-          ..bodyBytes = bytes;
+    final request = http.Request(
+      'PUT',
+      _uri(
+        '/transfers/${Uri.encodeComponent(transferId)}'
+        '/files/${Uri.encodeComponent(fileId)}/chunks/$index',
+      ),
+    )
+      ..headers.addAll({
+        ..._headers(),
+        'Content-Type': 'application/octet-stream',
+        'X-Chunk-Sha256': chunkSha256,
+      })
+      ..bodyBytes = bytes;
     final response = await _sendStreamed(request);
     final json = await _readJson(response);
     return _decode(() => ChunkUploadResult.fromJson(json));
@@ -384,21 +396,18 @@ class RelayDropClient {
     int? rangeEnd,
     String? ifRangeEtag,
   }) async {
-    final request =
-        http.Request(
-            'GET',
-            _uri(
-              '/transfers/${Uri.encodeComponent(transferId)}'
-              '/files/${Uri.encodeComponent(fileId)}/content',
-            ),
-          )
-          ..headers.addAll({
-            ..._headers(),
-            'Accept': 'application/octet-stream',
-            if (rangeStart != null)
-              'Range': 'bytes=$rangeStart-${rangeEnd ?? ''}',
-            if (ifRangeEtag != null) 'If-Range': ifRangeEtag,
-          });
+    final request = http.Request(
+      'GET',
+      _uri(
+        '/transfers/${Uri.encodeComponent(transferId)}'
+        '/files/${Uri.encodeComponent(fileId)}/content',
+      ),
+    )..headers.addAll({
+        ..._headers(),
+        'Accept': 'application/octet-stream',
+        if (rangeStart != null) 'Range': 'bytes=$rangeStart-${rangeEnd ?? ''}',
+        if (ifRangeEtag != null) 'If-Range': ifRangeEtag,
+      });
     final response = await _sendStreamed(request);
     if (response.statusCode != 200 && response.statusCode != 206) {
       // 错误响应体是 JSON，读完再抛，连接才能复用/释放。
@@ -420,27 +429,31 @@ class RelayDropClient {
   // ---------------------------------------------------------------------
 
   Map<String, String> _pageQuery(int? limit, String? cursor) => {
-    if (limit != null) 'limit': '$limit',
-    if (cursor != null) 'cursor': cursor,
-  };
+        if (limit != null) 'limit': '$limit',
+        if (cursor != null) 'cursor': cursor,
+      };
 
   Page<Transfer> _transferPage(Map<String, Object?> json) => Page(
-    items: [
-      for (final item in (json['items'] as List<Object?>? ?? const []))
-        Transfer.fromJson((item as Map).cast<String, Object?>()),
-    ],
-    nextCursor: json['next_cursor'] as String?,
-  );
+        items: [
+          for (final item in (json['items'] as List<Object?>? ?? const []))
+            Transfer.fromJson((item as Map).cast<String, Object?>()),
+        ],
+        nextCursor: json['next_cursor'] as String?,
+      );
 
   Future<Map<String, Object?>> _getJson(
     String path, {
     bool authenticated = true,
     Map<String, String>? query,
-  }) async {
-    final request = http.Request('GET', _uri(path, query))
-      ..headers.addAll(_headers(authenticated: authenticated));
-    final response = await _sendStreamed(request, timeout: requestTimeout);
-    return _readJson(response);
+  }) {
+    // GET 幂等：传输错误（多为复用到失效的 keep-alive 连接）
+    // 自动换新连接重试一次。
+    return _withTransportRetry(() async {
+      final request = http.Request('GET', _uri(path, query))
+        ..headers.addAll(_headers(authenticated: authenticated));
+      final response = await _sendStreamed(request, timeout: requestTimeout);
+      return _readJson(response);
+    });
   }
 
   Future<Map<String, Object?>> _sendJson(
@@ -448,15 +461,32 @@ class RelayDropClient {
     String path, {
     bool authenticated = true,
     Map<String, Object?>? body,
-  }) async {
-    final request = http.Request(method, _uri(path))
-      ..headers.addAll({
-        ..._headers(authenticated: authenticated),
-        if (body != null) 'Content-Type': 'application/json; charset=utf-8',
-      });
-    if (body != null) request.body = jsonEncode(body);
-    final response = await _sendStreamed(request, timeout: requestTimeout);
-    return _readJson(response);
+    Map<String, String>? extraHeaders,
+    bool retryable = false,
+  }) {
+    Future<Map<String, Object?>> attempt() async {
+      final request = http.Request(method, _uri(path))
+        ..headers.addAll({
+          ..._headers(authenticated: authenticated),
+          ...?extraHeaders,
+          if (body != null) 'Content-Type': 'application/json; charset=utf-8',
+        });
+      if (body != null) request.body = jsonEncode(body);
+      final response = await _sendStreamed(request, timeout: requestTimeout);
+      return _readJson(response);
+    }
+
+    return retryable ? _withTransportRetry(attempt) : attempt();
+  }
+
+  /// 幂等请求在传输层失败时重试一次（新连接）。
+  /// 业务错误（ApiException）不重试——服务端已明确拒绝。
+  Future<T> _withTransportRetry<T>(Future<T> Function() attempt) async {
+    try {
+      return await attempt();
+    } on RelayDropTransportException {
+      return attempt();
+    }
   }
 
   Future<void> _sendNoContent(String method, String path) async {

@@ -24,6 +24,7 @@ class FakeRelayDropClient extends RelayDropClient {
   final List<String> putLog = [];
   final List<int?> downloadRangeStarts = [];
   int createCalls = 0;
+  String? lastIdempotencyKey;
   int completeCalls = 0;
   int downloadCalls = 0;
   int ackCalls = 0;
@@ -69,8 +70,10 @@ class FakeRelayDropClient extends RelayDropClient {
     String? message,
     int? preferredChunkSize,
     TransferType type = TransferType.files,
+    String? idempotencyKey,
   }) async {
     createCalls++;
+    lastIdempotencyKey = idempotencyKey;
     lastCreateFiles = files;
     if (createRateLimitTimes > 0) {
       createRateLimitTimes--;

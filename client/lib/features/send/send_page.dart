@@ -155,9 +155,9 @@ class _SendPageState extends ConsumerState<SendPage> {
         ],
         if (send.sending)
           OutlinedButton.icon(
-            onPressed: notifier.cancel,
+            onPressed: send.cancelling ? null : notifier.cancel,
             icon: const Icon(Icons.cancel_outlined),
-            label: const Text('取消发送'),
+            label: Text(send.cancelling ? '正在取消…' : '取消发送'),
           )
         else ...[
           RdPrimaryButton(

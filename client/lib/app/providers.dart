@@ -418,6 +418,8 @@ final serviceProvider = Provider<RelayDropService>((ref) {
     httpClientFactory: ref.watch(httpClientFactoryProvider),
     onUnauthorized: () =>
         unawaited(ref.read(sessionProvider.notifier).handleUnauthorized()),
+    onConnectivityChanged: (online) =>
+        ref.read(sessionProvider.notifier).markConnectivity(online),
   );
 });
 
@@ -525,6 +527,19 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
     );
   }
 
+  /// 任意请求成功/传输层失败都更新离线状态（服务层回调），
+  /// 横幅不再只等心跳清除。恢复在线时顺带全量刷新对账。
+  void markConnectivity(bool online) {
+    final current = state.value;
+    if (current == null || !current.isBound) return;
+    if (online && current.offline) {
+      state = AsyncData(current.copyWith(offline: false));
+      unawaited(refreshAll());
+    } else if (!online && !current.offline) {
+      state = AsyncData(current.copyWith(offline: true));
+    }
+  }
+
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
     final interval = ref.read(heartbeatIntervalProvider);
@@ -575,8 +590,7 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
       }
       final current = state.value;
       if (current != null && current.offline) {
-        state = AsyncData(current.copyWith(offline: false));
-        await refreshAll();
+        markConnectivity(true);
       } else if (_eventClient?.isConnected != true) {
         // 轮询兜底（T10）：WebSocket 未连接（服务端不支持/断线退避中）
         // 时，每个心跳周期全量刷新，保证新文件与设备状态最终可见。
@@ -587,10 +601,7 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
       }
     } catch (error) {
       if (isUnauthorizedError(error)) return; // 回调已处理跳绑定页
-      final current = state.value;
-      if (current != null && !current.offline) {
-        state = AsyncData(current.copyWith(offline: true));
-      }
+      markConnectivity(false);
     }
   }
 
@@ -1071,6 +1082,7 @@ final class SendState {
     this.progress,
     this.phase,
     this.sending = false,
+    this.cancelling = false,
     this.done = false,
     this.errorMessage,
     this.transferId,
@@ -1085,6 +1097,9 @@ final class SendState {
   final double? progress;
   final TransferPhase? phase;
   final bool sending;
+
+  /// 已点取消、等待任务真正停下（UI 立即反馈）。
+  final bool cancelling;
   final bool done;
   final String? errorMessage;
 
@@ -1113,6 +1128,7 @@ final class SendState {
     double? progress,
     TransferPhase? phase,
     bool? sending,
+    bool? cancelling,
     bool? done,
     String? errorMessage,
     String? transferId,
@@ -1128,6 +1144,7 @@ final class SendState {
       progress: clearProgress ? null : (progress ?? this.progress),
       phase: clearProgress ? null : (phase ?? this.phase),
       sending: sending ?? this.sending,
+      cancelling: cancelling ?? this.cancelling,
       done: done ?? this.done,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       transferId: transferId ?? this.transferId,
@@ -1227,6 +1244,7 @@ final class SendNotifier extends Notifier<SendState> {
     final resumeId = state.resumeTransferId ?? state.transferId;
     state = state.copyWith(
       sending: true,
+      cancelling: false,
       done: false,
       progress: 0,
       phase: TransferPhase.hashing,
@@ -1272,6 +1290,7 @@ final class SendNotifier extends Notifier<SendState> {
       );
       state = state.copyWith(
         sending: false,
+        cancelling: false,
         done: true,
         progress: 1,
         phase: TransferPhase.completed,
@@ -1319,6 +1338,7 @@ final class SendNotifier extends Notifier<SendState> {
       final cancelled = error is TransferCancelledException;
       state = state.copyWith(
         sending: false,
+        cancelling: false,
         done: false,
         errorMessage:
             cancelled ? '已取消发送，服务器暂存已清理。' : userMessageForError(error),
@@ -1347,7 +1367,10 @@ final class SendNotifier extends Notifier<SendState> {
 
   void cancel() {
     final taskId = _taskId;
-    if (taskId != null) ref.read(serviceProvider).cancelTask(taskId);
+    if (taskId == null || state.cancelling) return;
+    // 立即给 UI 反馈；runner 关闭任务连接打断在途请求。
+    state = state.copyWith(cancelling: true);
+    ref.read(serviceProvider).cancelTask(taskId);
   }
 
   /// 放弃续传凭据并取消服务端未完成传输。

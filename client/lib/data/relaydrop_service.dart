@@ -17,6 +17,7 @@ import 'package:platform_api/platform_api.dart';
 import '../platform/local_files.dart';
 import '../platform/transfer_runner.dart';
 import 'error_messages.dart';
+import 'http_client_factory.dart';
 import 'io_event_transport.dart';
 import 'repository.dart';
 import 'session_store.dart';
@@ -65,12 +66,14 @@ final class RelayDropService {
     http.Client Function()? httpClientFactory,
     domain.DevicePlatform? platform,
     void Function()? onUnauthorized,
+    void Function(bool online)? onConnectivityChanged,
   })  : _store = SessionStore(storage),
         _runner = runner,
         _downloadDirectory = downloadDirectory,
         _httpClientFactory = httpClientFactory,
         _platform = platform ?? detectDevicePlatform(),
-        _onUnauthorized = onUnauthorized;
+        _onUnauthorized = onUnauthorized,
+        _onConnectivityChanged = onConnectivityChanged;
 
   final SessionStore _store;
   final TransferRunner _runner;
@@ -78,6 +81,10 @@ final class RelayDropService {
   final http.Client Function()? _httpClientFactory;
   final domain.DevicePlatform _platform;
   final void Function()? _onUnauthorized;
+
+  /// 任意请求成功/传输层失败时通知上层更新离线横幅：
+  /// 不再只靠心跳，刷新/发送/接收成功都应清除 offline。
+  final void Function(bool online)? _onConnectivityChanged;
 
   BindingInfo? _binding;
   domain.ServerInfo? _serverInfo;
@@ -99,7 +106,7 @@ final class RelayDropService {
     return protocol.RelayDropClient(
       baseUri: baseUri,
       deviceToken: token,
-      httpClient: _httpClientFactory?.call(),
+      httpClient: _httpClientFactory?.call() ?? createRelayDropHttpClient(),
       protocolVersion: clientProtocolVersion,
     );
   }
@@ -108,9 +115,12 @@ final class RelayDropService {
   /// 跳回绑定页；其他错误原样上抛，UI 按 code 显示文案。
   Future<T> _guard<T>(Future<T> Function() action) async {
     try {
-      return await action();
+      final result = await action();
+      _onConnectivityChanged?.call(true);
+      return result;
     } catch (error) {
       if (isUnauthorizedError(error)) _onUnauthorized?.call();
+      if (isTransportError(error)) _onConnectivityChanged?.call(false);
       rethrow;
     }
   }
@@ -386,6 +396,7 @@ final class RelayDropService {
         },
       );
       await _store.clearPendingUpload();
+      _onConnectivityChanged?.call(true);
       return outcome;
     } on TransferCancelledException {
       // 用户取消：服务端传输一并取消释放配额，续传凭据作废。
@@ -393,6 +404,7 @@ final class RelayDropService {
       rethrow;
     } catch (error) {
       if (isUnauthorizedError(error)) _onUnauthorized?.call();
+      if (isTransportError(error)) _onConnectivityChanged?.call(false);
       rethrow;
     }
   }
@@ -452,7 +464,7 @@ final class RelayDropService {
     }
     final directory = await _downloadDirectory();
     try {
-      return await _runner.download(
+      final outcome = await _runner.download(
         taskId: newDownloadTaskId(current.id),
         baseUri: normalizeServerUrl(binding.serverUrl),
         deviceToken: token,
@@ -470,8 +482,11 @@ final class RelayDropService {
         directory: directory,
         onProgress: onProgress,
       );
+      _onConnectivityChanged?.call(true);
+      return outcome;
     } catch (error) {
       if (isUnauthorizedError(error)) _onUnauthorized?.call();
+      if (isTransportError(error)) _onConnectivityChanged?.call(false);
       rethrow;
     }
   }

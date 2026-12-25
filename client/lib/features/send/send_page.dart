@@ -14,7 +14,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../app/providers.dart';
 import '../../shared/format.dart';
 import '../../shared/platform_icon.dart';
-import '../sent/sent_page.dart';
 
 class SendPage extends ConsumerStatefulWidget {
   const SendPage({super.key});
@@ -57,30 +56,7 @@ class _SendPageState extends ConsumerState<SendPage> {
           WarningBanner(message: send.pendingNotice!, icon: Icons.history),
           const SizedBox(height: RdSpacing.md),
         ],
-        Row(
-          children: [
-            Expanded(
-              child: Text('发送到', style: theme.textTheme.titleMedium),
-            ),
-            TextButton.icon(
-              onPressed: () {
-                unawaited(ref.read(sentProvider.notifier).refresh());
-                unawaited(
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => Scaffold(
-                        appBar: AppBar(title: const Text('发件箱')),
-                        body: const SentPage(),
-                      ),
-                    ),
-                  ),
-                );
-              },
-              icon: const Icon(Icons.outbox_outlined),
-              label: const Text('发件箱'),
-            ),
-          ],
-        ),
+        Text('发送到', style: theme.textTheme.titleMedium),
         const SizedBox(height: RdSpacing.sm),
         if (devicesState.loading && !devicesState.hasLoaded)
           const Padding(

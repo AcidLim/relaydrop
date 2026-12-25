@@ -1123,7 +1123,7 @@ final class SendState {
   final bool done;
   final String? errorMessage;
 
-  /// 发送成功后的短暂提示（几秒后自动消失，详情看发件箱）。
+  /// 发送成功后的短暂提示（几秒后自动消失，详情看记录页）。
   final String? successMessage;
 
   /// 服务端传输 ID（创建后有值，失败重试靠它续传）。
@@ -1323,7 +1323,7 @@ final class SendNotifier extends Notifier<SendState> {
           );
         },
       );
-      // 成功即清空已选文件与进度区：状态详情去发件箱看，
+      // 成功即清空已选文件与进度区：状态详情去记录页看，
       // 发送页只留一条短暂提示，避免进度条长期占位、
       // 也避免同一批文件被误点再发一次（Linux 本地文件此前不清）。
       final sentFiles = state.files;
@@ -1334,7 +1334,7 @@ final class SendNotifier extends Notifier<SendState> {
         files: const [],
         clearProgress: true,
         clearResume: true,
-        successMessage: '已发送，等待对方接收。接收状态可在右上角「发件箱」查看。',
+        successMessage: '已发送，等待对方接收。接收状态可在「记录」页查看。',
       );
       _successTimer?.cancel();
       _successTimer = Timer(const Duration(seconds: 5), () {

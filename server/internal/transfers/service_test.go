@@ -323,6 +323,19 @@ func TestFileHashMismatchStaysUploading(t *testing.T) {
 	uploadAll(t, f, tr, content)
 	_, err = f.svc.Complete(ctx, sender, tr.ID)
 	expectCode(t, err, 422, "file_hash_mismatch")
+	// 协议 1.1 §5.5：details 带 file_id 与期望/实际哈希、大小。
+	var apiErr *transfers.Error
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v", err)
+	}
+	details, _ := apiErr.Details.(map[string]any)
+	if details["file_id"] != tr.Files[0].ID ||
+		details["expected_sha256"] != shaHex([]byte("87654321")) ||
+		details["actual_sha256"] != shaHex(content) ||
+		details["expected_size"] != int64(8) ||
+		details["actual_size"] != int64(8) {
+		t.Fatalf("file_hash_mismatch details = %v", details)
+	}
 	got, err := f.svc.Get(ctx, sender, tr.ID)
 	if err != nil || got.Status != transfers.StatusUploading {
 		t.Fatalf("status = %+v, err = %v, want uploading", got, err)
@@ -620,5 +633,98 @@ func TestChunkSizeNegotiation(t *testing.T) {
 	odd := int64(1<<20 + 12345)
 	if got := mk(&odd); got != 1<<20 {
 		t.Fatalf("floored = %d", got)
+	}
+}
+
+// 协议 1.1 §5.1：Idempotency-Key 同发送设备+同 key 返回已有传输，
+// 不重复预留配额；不同发送设备同 key 互不影响；格式非法 400。
+func TestCreateIdempotencyKey(t *testing.T) {
+	// 配额只够一笔 10 字节传输：重复创建若重复预留必然 507。
+	f := newFixture(t, func(cfg *transfers.Config) { cfg.StorageQuota = 12 })
+	ctx := context.Background()
+	content := []byte("0123456789")
+	in := transfers.CreateInput{
+		RecipientDeviceID: recipient.DeviceID,
+		Files:             []transfers.CreateFileInput{{Name: "a", Size: 10, SHA256: shaHex(content)}},
+		IdempotencyKey:    "create-0001",
+	}
+	first, err := f.svc.Create(ctx, sender, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := f.svc.Create(ctx, sender, in)
+	if err != nil {
+		t.Fatalf("replay create: %v", err)
+	}
+	if again.ID != first.ID {
+		t.Fatalf("replay id = %s, want %s", again.ID, first.ID)
+	}
+	// 无 key 再建一笔同大小 → 配额只预留了一次但已占满，应 507。
+	noKey := in
+	noKey.IdempotencyKey = ""
+	_, err = f.svc.Create(ctx, sender, noKey)
+	expectCode(t, err, 507, "quota_exceeded")
+	// 推进到 ready 后重放，返回当前状态而非新建 uploading。
+	uploadAll(t, f, first, content)
+	if _, err := f.svc.Complete(ctx, sender, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	again, err = f.svc.Create(ctx, sender, in)
+	if err != nil || again.ID != first.ID || again.Status != transfers.StatusReady {
+		t.Fatalf("replay after ready = %+v, err = %v", again, err)
+	}
+	// 不同发送设备用同一 key 是另一笔（配额已满会 507，
+	// 先拒收释放配额再验证能建且 ID 不同）。
+	if _, err := f.svc.Reject(ctx, recipient, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	other := in
+	other.RecipientDeviceID = sender.DeviceID
+	second, err := f.svc.Create(ctx, recipient, other)
+	if err != nil {
+		t.Fatalf("same key other sender: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatal("same key other sender returned same transfer")
+	}
+	// 格式非法：含空格、超长、非 ASCII。
+	for _, bad := range []string{"has space", string(make([]byte, 129)), "键"} {
+		badIn := in
+		badIn.IdempotencyKey = bad
+		_, err := f.svc.Create(ctx, sender, badIn)
+		expectCode(t, err, 400, "invalid_request")
+	}
+}
+
+// 协议 1.1 §5.1：创建响应 files[] 与请求 files[] 同序，
+// 后续查询（DB 读回）也保持同序。
+func TestCreateFilesOrderPreserved(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	names := []string{"c.txt", "a.txt", "b.txt"}
+	var files []transfers.CreateFileInput
+	for _, n := range names {
+		files = append(files, transfers.CreateFileInput{
+			Name: n, Size: 1, SHA256: shaHex([]byte(n))})
+	}
+	tr, err := f.svc.Create(ctx, sender, transfers.CreateInput{
+		RecipientDeviceID: recipient.DeviceID, Files: files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range names {
+		if tr.Files[i].Name != n {
+			t.Fatalf("create files[%d] = %s, want %s", i, tr.Files[i].Name, n)
+		}
+	}
+	got, err := f.svc.Get(ctx, recipient, tr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, n := range names {
+		if got.Files[i].Name != n || got.Files[i].ID != tr.Files[i].ID {
+			t.Fatalf("get files[%d] = %s/%s, want %s/%s",
+				i, got.Files[i].Name, got.Files[i].ID, n, tr.Files[i].ID)
+		}
 	}
 }

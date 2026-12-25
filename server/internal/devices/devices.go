@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/AcidLim/relaydrop/server/internal/auth"
@@ -106,7 +107,8 @@ func validateUsername(username string) error {
 		return fmt.Errorf("%w: username must be 1-64 characters", ErrInvalidInput)
 	}
 	for _, r := range username {
-		if r <= ' ' || r == 0x7f {
+		// Unicode 空白（含全角空格等）与控制字符一律拒绝（protocol §3.1）。
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return fmt.Errorf("%w: username must not contain whitespace or control characters", ErrInvalidInput)
 		}
 	}

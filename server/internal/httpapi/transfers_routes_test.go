@@ -252,3 +252,71 @@ func TestHTTPAuthAndErrors(t *testing.T) {
 		t.Fatalf("inbox = %d %s", resp.StatusCode, data)
 	}
 }
+
+// 协议 1.1：传输路由与 auth/devices 路由一致——方法不对返回
+// JSON 405 + Allow，未知子路径 JSON 404，协议头损坏 400、
+// 主版本不兼容 426；Idempotency-Key 重复创建返回同一传输。
+func TestHTTPProtocol11Alignment(t *testing.T) {
+	h := newMux(t)
+
+	// DELETE /transfers/{id} 不存在该方法 → 405 JSON + Allow: GET, HEAD。
+	resp, data := do(t, h, "DELETE", "/api/v1/transfers/some-id", "dev-a", nil, nil)
+	if resp.StatusCode != 405 || errorCode(t, data) != "invalid_request" ||
+		resp.Header.Get("Allow") != "GET, HEAD" {
+		t.Fatalf("405 = %d allow=%q body=%s", resp.StatusCode, resp.Header.Get("Allow"), data)
+	}
+	// PUT /transfers → Allow 列出 POST 与 GET, HEAD。
+	resp, _ = do(t, h, "PUT", "/api/v1/transfers", "dev-a", nil, nil)
+	if resp.StatusCode != 405 || resp.Header.Get("Allow") != "GET, HEAD, POST" {
+		t.Fatalf("405 transfers = %d allow=%q", resp.StatusCode, resp.Header.Get("Allow"))
+	}
+	// 未知子路径 → JSON 404 not_found。
+	resp, data = do(t, h, "GET", "/api/v1/transfers/some-id/bogus", "dev-a", nil, nil)
+	if resp.StatusCode != 404 || errorCode(t, data) != "not_found" {
+		t.Fatalf("unknown subpath = %d %s", resp.StatusCode, data)
+	}
+	// 协议头损坏 → 400；主版本 2 → 426（传输路由同样生效）。
+	resp, data = do(t, h, "GET", "/api/v1/inbox", "dev-a", nil,
+		map[string]string{"X-RelayDrop-Protocol": "abc"})
+	if resp.StatusCode != 400 || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("malformed protocol header = %d %s", resp.StatusCode, data)
+	}
+	resp, data = do(t, h, "GET", "/api/v1/inbox", "dev-a", nil,
+		map[string]string{"X-RelayDrop-Protocol": "2.0"})
+	if resp.StatusCode != 426 || errorCode(t, data) != "protocol_version_unsupported" {
+		t.Fatalf("protocol 2.0 = %d %s", resp.StatusCode, data)
+	}
+
+	// Idempotency-Key：同 key 两次 POST 返回同一传输 ID，均 201。
+	content := []byte("0123456789")
+	createBody, _ := json.Marshal(map[string]any{
+		"recipient_device_id": "dev-b",
+		"files": []map[string]any{
+			{"name": "a.bin", "size": len(content), "sha256": shaHex(content)},
+		},
+	})
+	var ids []string
+	for i := 0; i < 2; i++ {
+		resp, data = do(t, h, "POST", "/api/v1/transfers", "dev-a",
+			bytes.NewReader(createBody),
+			map[string]string{"Idempotency-Key": "http-key-1"})
+		if resp.StatusCode != 201 {
+			t.Fatalf("create %d = %d %s", i, resp.StatusCode, data)
+		}
+		var tr transfers.Transfer
+		if err := json.Unmarshal(data, &tr); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, tr.ID)
+	}
+	if ids[0] != ids[1] {
+		t.Fatalf("idempotent create ids = %v", ids)
+	}
+	// key 格式非法（含空格）→ 400 invalid_request。
+	resp, data = do(t, h, "POST", "/api/v1/transfers", "dev-a",
+		bytes.NewReader(createBody),
+		map[string]string{"Idempotency-Key": "bad key"})
+	if resp.StatusCode != 400 || errorCode(t, data) != "invalid_request" {
+		t.Fatalf("bad idempotency key = %d %s", resp.StatusCode, data)
+	}
+}

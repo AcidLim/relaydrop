@@ -75,7 +75,7 @@ void main() {
         httpClient: MockClient((request) async {
           expect(request.url.path, '/api/v1/server-info');
           expect(request.headers.containsKey('authorization'), isFalse);
-          expect(request.headers['x-relaydrop-protocol'], '1.0');
+          expect(request.headers['x-relaydrop-protocol'], '1.1');
           return jsonResponse({
             'name': 'RelayDrop',
             'server_version': '0.1.0',

@@ -161,6 +161,9 @@ type CreateInput struct {
 	Message            *string           `json:"message"`
 	PreferredChunkSize *int64            `json:"preferred_chunk_size"`
 	Files              []CreateFileInput `json:"files"`
+	// IdempotencyKey 来自 Idempotency-Key 请求头（protocol §5.1），
+	// 不在 JSON 体里；空字符串表示未提供。
+	IdempotencyKey string `json:"-"`
 }
 
 // ChunkResult 是 PUT chunk 响应（protocol §5.3）。

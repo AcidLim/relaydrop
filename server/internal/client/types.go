@@ -8,7 +8,7 @@ import (
 )
 
 // ProtocolVersion 是本客户端实现的协议版本（docs/protocol.md §9）。
-const ProtocolVersion = "1.0"
+const ProtocolVersion = "1.1"
 
 // ServerInfo 对应 GET /api/v1/server-info（protocol.md §2）。
 type ServerInfo struct {

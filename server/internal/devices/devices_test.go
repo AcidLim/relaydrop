@@ -208,6 +208,10 @@ func TestCreateUserValidation(t *testing.T) {
 	if _, err := svc.CreateUser(ctx, "bad name", "password-123"); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("username with space err = %v", err)
 	}
+	// Unicode 空白（全角空格）同样拒绝（protocol §3.1）。
+	if _, err := svc.CreateUser(ctx, "bad\u3000name", "password-123"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("username with ideographic space err = %v", err)
+	}
 	if _, err := svc.CreateUser(ctx, "lin", "password-123"); err != nil {
 		t.Fatal(err)
 	}

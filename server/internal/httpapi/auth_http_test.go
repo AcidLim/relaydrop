@@ -162,7 +162,7 @@ func TestBindErrorsAndServerInfo(t *testing.T) {
 
 	// server-info 无需认证，字段齐全。
 	status, info, _ := doJSON(t, http.MethodGet, srv.URL+"/api/v1/server-info", "", "")
-	if status != http.StatusOK || info["protocol_version"] != "1.0" || info["name"] != "RelayDrop" {
+	if status != http.StatusOK || info["protocol_version"] != "1.1" || info["name"] != "RelayDrop" {
 		t.Fatalf("server-info: %d %v", status, info)
 	}
 	limits, _ := info["limits"].(map[string]any)
@@ -243,7 +243,7 @@ func TestProtocolVersionHeader(t *testing.T) {
 		t.Fatalf("protocol 2.0: %d %v", resp.StatusCode, out)
 	}
 	details, _ := out["error"].(map[string]any)["details"].(map[string]any)
-	if details["server_protocol_version"] != "1.0" {
+	if details["server_protocol_version"] != "1.1" {
 		t.Fatalf("426 details: %v", details)
 	}
 

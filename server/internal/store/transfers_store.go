@@ -21,6 +21,10 @@ var ErrQuotaExceeded = errors.New("store: quota exceeded")
 // ErrTransferNotFound 表示记录不存在。
 var ErrTransferNotFound = errors.New("store: not found")
 
+// ErrIdempotencyConflict 表示 (sender_device_id, idempotency_key)
+// 已被另一笔传输占用（并发重复创建时后到者命中唯一索引，protocol §5.1）。
+var ErrIdempotencyConflict = errors.New("store: idempotency key conflict")
+
 // TransferRecord 是 transfers 表一行。
 type TransferRecord struct {
 	ID                 string
@@ -37,7 +41,10 @@ type TransferRecord struct {
 	ReadyAt            *time.Time
 	ExpiresAt          time.Time
 	FinishedAt         *time.Time
-	Files              []TransferFileRecord
+	// IdempotencyKey 是创建时的 Idempotency-Key（protocol §5.1），
+	// 未提供时为 nil；与 SenderDeviceID 组成唯一约束。
+	IdempotencyKey *string
+	Files          []TransferFileRecord
 }
 
 // TransferFileRecord 是 transfer_files 表一行。
@@ -82,7 +89,8 @@ CREATE TABLE IF NOT EXISTS transfers (
 	created_at TEXT NOT NULL,
 	ready_at TEXT,
 	expires_at TEXT NOT NULL,
-	finished_at TEXT
+	finished_at TEXT,
+	idempotency_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_transfers_recipient_status
 	ON transfers(recipient_device_id, status, ready_at);
@@ -110,11 +118,52 @@ CREATE INDEX IF NOT EXISTS idx_transfer_files_transfer
 `
 
 // MigrateTransfers 建表（幂等）。装配时在 T02 的迁移之后或之前调用均可。
+// 协议 1.1 起 transfers 多一列 idempotency_key：旧库（1.0 建的表）
+// 在此补列，再建唯一索引；新库建表语句已含该列，补列步骤自动跳过。
 func (s *TransferStore) MigrateTransfers(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, transfersSchema); err != nil {
 		return fmt.Errorf("store: migrate transfers: %w", err)
 	}
+	has, err := s.hasColumn(ctx, "transfers", "idempotency_key")
+	if err != nil {
+		return err
+	}
+	if !has {
+		if _, err := s.db.ExecContext(ctx,
+			`ALTER TABLE transfers ADD COLUMN idempotency_key TEXT`); err != nil {
+			return fmt.Errorf("store: migrate transfers add idempotency_key: %w", err)
+		}
+	}
+	// 同一发送设备 + 同一 key 只允许一笔传输（protocol §5.1）；
+	// 部分索引使未带 key 的传输（NULL）互不影响。
+	if _, err := s.db.ExecContext(ctx, `
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_sender_idempotency
+		ON transfers(sender_device_id, idempotency_key)
+		WHERE idempotency_key IS NOT NULL`); err != nil {
+		return fmt.Errorf("store: migrate transfers idempotency index: %w", err)
+	}
 	return nil
+}
+
+func (s *TransferStore) hasColumn(ctx context.Context, table, column string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, fmt.Errorf("store: table_info %s: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("store: scan table_info: %w", err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func fmtTime(t time.Time) string {
@@ -159,12 +208,17 @@ func (s *TransferStore) CreateTransfer(ctx context.Context, tr *TransferRecord, 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO transfers (id, user_id, sender_device_id, recipient_device_id,
 			sender_name_snapshot, type, message, status, total_size, chunk_size,
-			created_at, ready_at, expires_at, finished_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+			created_at, ready_at, expires_at, finished_at, idempotency_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)`,
 		tr.ID, tr.UserID, tr.SenderDeviceID, tr.RecipientDeviceID,
 		tr.SenderNameSnapshot, tr.Type, tr.Message, tr.Status, tr.TotalSize,
-		tr.ChunkSize, fmtTime(tr.CreatedAt), fmtTime(tr.ExpiresAt))
+		tr.ChunkSize, fmtTime(tr.CreatedAt), fmtTime(tr.ExpiresAt),
+		tr.IdempotencyKey)
 	if err != nil {
+		if tr.IdempotencyKey != nil &&
+			strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return ErrIdempotencyConflict
+		}
 		return fmt.Errorf("store: insert transfer: %w", err)
 	}
 	for _, f := range tr.Files {
@@ -248,6 +302,26 @@ func (s *TransferStore) GetTransfer(ctx context.Context, id string) (*TransferRe
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: get transfer: %w", err)
+	}
+	if err := s.loadFiles(ctx, tr); err != nil {
+		return nil, err
+	}
+	return tr, nil
+}
+
+// GetTransferByIdempotencyKey 按（发送设备, Idempotency-Key）取已有传输
+// （含文件行）；不存在返回 ErrTransferNotFound（protocol §5.1）。
+func (s *TransferStore) GetTransferByIdempotencyKey(ctx context.Context,
+	senderDeviceID, key string) (*TransferRecord, error) {
+	tr, err := scanTransfer(s.db.QueryRowContext(ctx,
+		`SELECT `+transferCols+` FROM transfers
+		 WHERE sender_device_id = ? AND idempotency_key = ?`,
+		senderDeviceID, key))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrTransferNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: get transfer by idempotency key: %w", err)
 	}
 	if err := s.loadFiles(ctx, tr); err != nil {
 		return nil, err

@@ -125,16 +125,17 @@ func handle(mux *http.ServeMux, method, pattern string, h http.HandlerFunc) {
 	mux.Handle(method+" "+pattern, ProtocolVersionMiddleware(h))
 	// 不能用无方法的 pattern 做 405 兜底：它会与同级通配路由冲突
 	// （如 /devices/me vs DELETE /devices/{id}，ServeMux 注册时 panic）。
-	// 改为逐个注册其他常见方法。
-	for _, m := range []string{
-		http.MethodGet, http.MethodPost, http.MethodPut,
-		http.MethodPatch, http.MethodDelete,
-	} {
+	// 改为逐个注册其他标准方法（protocol §1.3：JSON 405 + Allow）。
+	allow := method
+	if method == http.MethodGet {
+		allow = "GET, HEAD" // ServeMux 对 GET 路由自动应答 HEAD
+	}
+	for _, m := range allMethods {
 		if m == method {
 			continue
 		}
 		mux.HandleFunc(m+" "+pattern, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Allow", method)
+			w.Header().Set("Allow", allow)
 			WriteError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed")
 		})
 	}

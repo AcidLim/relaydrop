@@ -97,7 +97,7 @@ func (h *transferHandlers) principal(w http.ResponseWriter, r *http.Request) (tr
 	return p, true
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func writeTransferJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -118,7 +118,7 @@ func writeError(w http.ResponseWriter, err error) {
 	if apiErr.Details != nil {
 		body["error"].(map[string]any)["details"] = apiErr.Details
 	}
-	writeJSON(w, apiErr.Status, body)
+	writeTransferJSON(w, apiErr.Status, body)
 }
 
 func (h *transferHandlers) create(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +137,7 @@ func (h *transferHandlers) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, tr)
+	writeTransferJSON(w, http.StatusCreated, tr)
 }
 
 func parsePagination(w http.ResponseWriter, r *http.Request) (limit int, cursor string, ok bool) {
@@ -171,7 +171,7 @@ func (h *transferHandlers) list(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	writeTransferJSON(w, http.StatusOK, result)
 }
 
 func (h *transferHandlers) inbox(w http.ResponseWriter, r *http.Request) {
@@ -188,7 +188,7 @@ func (h *transferHandlers) inbox(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	writeTransferJSON(w, http.StatusOK, result)
 }
 
 func (h *transferHandlers) get(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +201,7 @@ func (h *transferHandlers) get(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, tr)
+	writeTransferJSON(w, http.StatusOK, tr)
 }
 
 func (h *transferHandlers) uploadChunk(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +221,7 @@ func (h *transferHandlers) uploadChunk(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, result)
+	writeTransferJSON(w, http.StatusOK, result)
 }
 
 func (h *transferHandlers) fileProgress(w http.ResponseWriter, r *http.Request) {
@@ -234,7 +234,7 @@ func (h *transferHandlers) fileProgress(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, progress)
+	writeTransferJSON(w, http.StatusOK, progress)
 }
 
 type transitionFunc func(ctx context.Context, p transfers.Principal, id string) (*transfers.Transfer, error)
@@ -250,7 +250,7 @@ func (h *transferHandlers) transition(fn transitionFunc) http.HandlerFunc {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, tr)
+		writeTransferJSON(w, http.StatusOK, tr)
 	}
 }
 

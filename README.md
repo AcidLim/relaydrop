@@ -10,10 +10,23 @@
 
 ## 当前状态
 
-原型阶段（Wave 0 完成：协议契约与仓库骨架）。
-服务端与客户端业务代码尚未实现，按 `prompts/` 的任务拆分推进中。
-首发平台：Android、Linux；服务端为 Go 单二进制，目标部署在
-普通 Linux 服务器 / NAS / Docker（2 核 2G 绰绰有余）。
+核心已完成并在真实环境跑通（2026-12-25）：
+
+- **服务端 + CLI**（Go 单二进制，自带 SQLite）：账号/设备绑定、
+  分块断点续传、离线暂存（默认保留 7 天）、手动接收/拒收、
+  WebSocket 推送、绑定限流等均已实现并通过端到端测试。
+- **Linux 客户端**（Flutter）：已完成，可绑定、收发文件。
+- **Android 客户端**：App 本体已完成；Android 平台适配（系统分享
+  发送、通知保活、安全存储、接收文件落「下载/RelayDrop」等）
+  在 `feat/T08-android-platform` 分支，待真机验收后合并。
+- **真实部署已验证**：Ubuntu 服务器（2 核 2G）上单二进制 +
+  systemd 部署，只监听 Tailscale 地址，手机/电脑经 FlClash
+  内置 Tailscale 出站连接。
+- **尚未验证**：Docker 部署首跑、CI。Docker 配置已备好
+  （`deploy/`），但还没在真实环境完整跑过一遍，别当已验证用。
+
+首发平台：Android、Linux；服务端目标部署在普通 Linux 服务器 /
+NAS / Docker（2 核 2G 绰绰有余）。
 
 ## 仓库布局
 
@@ -21,20 +34,25 @@
 relaydrop/
 ├── AGENT.md            # 总规划与多 agent 协作手册（唯一共同依据）
 ├── docs/
-│   └── protocol.md     # 协议契约：接口、状态机、错误码（实现照此写）
+│   ├── protocol.md     # 协议契约：接口、状态机、错误码（实现照此写）
+│   ├── deploy.md       # 部署指南：Docker / systemd、HTTPS 三种场景、配置项
+│   ├── operations.md   # 服务器运维手册：日常检查、备份升级、故障排查
+│   ├── faq.md          # 常见问题速查
+│   └── security-review.md  # 安全审查报告
 ├── server/             # Go module：服务端 + CLI
 │   ├── cmd/relaydrop-server/
 │   ├── cmd/relaydrop-cli/
 │   └── internal/       # auth / devices / transfers / storage /
 │                       # notify / httpapi / store / client
-├── client/             # Flutter App（组装层，工程由 T04 初始化）
+├── client/             # Flutter App（Android / Linux）
 ├── packages/           # Dart 包（path 依赖）
 │   ├── core_protocol/  # API 模型与客户端、错误码
 │   ├── core_domain/    # 纯业务：实体、用例、仓储接口
 │   ├── core_transfer/  # 分块上传/下载引擎、续传、哈希、队列
 │   ├── design_system/  # 设计令牌与通用组件
 │   └── platform_api/   # 平台能力接口（只定义，不实现）
-├── deploy/             # Docker Compose / Caddy 示例（T11 完成）
+├── deploy/             # Docker Compose / Caddy / systemd 单元与配置示例
+├── tests/e2e/          # 端到端测试脚本
 └── prompts/            # 每个 agent 的任务提示词（T01–T12）
 ```
 
@@ -51,7 +69,9 @@ relaydrop/
 
 服务端是 Go 单二进制（自带 SQLite，不依赖外部服务），
 两种部署方式任选，完整步骤、HTTPS 场景、备份恢复见
-[`docs/deploy.md`](docs/deploy.md)，出问题查 [`docs/faq.md`](docs/faq.md)。
+[`docs/deploy.md`](docs/deploy.md)，日常运维见
+[`docs/operations.md`](docs/operations.md)，出问题查
+[`docs/faq.md`](docs/faq.md)。
 
 **Docker Compose**（数据存在卷里，删容器不丢）：
 
@@ -61,26 +81,40 @@ docker compose -f deploy/docker-compose.yml run --rm relaydrop user add lin
 curl http://127.0.0.1:8080/api/v1/server-info   # 有 JSON 返回即部署成功
 ```
 
-**单二进制 + systemd**：`cd server && go build -o relaydrop-server ./cmd/relaydrop-server`，
+**单二进制 + systemd**（已在真实服务器验证）：`cd server && go build -o relaydrop-server ./cmd/relaydrop-server`，
 把二进制装到 `/usr/local/bin/`、`deploy/relaydrop.service` 装到
 `/etc/systemd/system/`，建专用用户后 `systemctl enable --now relaydrop`，
 再 `relaydrop-server user add <账号>` 建号（细节见部署文档）。
+走 Tailscale 时**先 `tailscale up` 登录拿到 `100.x` 地址**，
+把配置里的监听地址改成它，再启动服务；验证用
+`curl http://100.x.y.z:8080/api/v1/server-info`（填 Tailscale
+地址，不是 `127.0.0.1`）。
 
 服务端只讲明文 HTTP，加密靠部署方式：有域名用 Caddy 反代自动证书
 （示例 `deploy/Caddyfile.example`）；没域名走 Tailscale
-（客户端填 `http://100.x.y.z:8080`，流量在隧道内加密）或可信局域网；
-自签证书因客户端尚不支持指纹固定暂时走不通。**明文端口不要直接
-暴露在公网上。** 配置（监听地址、配额、保留天数等）全走环境变量，
-表格见部署文档「配置项」。
+（客户端填 `http://100.x.y.z:8080`，流量在隧道内加密；手机/电脑
+可用 FlClash 内置 Tailscale 出站，不必装官方 App，见部署文档）
+或可信局域网；自签证书因客户端尚不支持指纹固定暂时走不通。
+**明文端口不要直接暴露在公网上。** 配置（监听地址、配额、
+保留天数等）全走环境变量，表格见部署文档「配置项」。
 
-## 本地验证（骨架阶段）
+## 本地验证
 
 ```bash
+# 服务端与 CLI（需要 Go 1.23 或更高版本）
 cd server
 go vet ./...
 go build ./...
 go test ./...
+
+# 客户端（需要 Flutter ≥ 3.47；Android 构建还需 JDK 17 与 Android SDK 36）
+cd ../client
+flutter pub get
+flutter analyze
+flutter test
+flutter build apk --debug     # Android
+flutter build linux           # Linux 桌面
 ```
 
-需要 Go 1.23 或更高版本。Flutter 客户端工程由 T04 初始化，
-在此之前 `client/` 与 `packages/` 只有 pubspec 占位与目录说明。
+端到端测试脚本在 `tests/e2e/`。CI 尚未接通，以上命令目前靠
+本地手动跑。

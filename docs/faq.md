@@ -1,6 +1,7 @@
 # RelayDrop 常见问题
 
-部署步骤看 [deploy.md](deploy.md)，这里只回答出问题时怎么办。
+部署步骤看 [deploy.md](deploy.md)，日常运维看
+[operations.md](operations.md)，这里只回答出问题时怎么办。
 
 ## 启动与连接
 
@@ -26,8 +27,10 @@ Caddyfile 里的 `reverse_proxy` 也要跟着改。
 
 按顺序排查：
 
-1. 在服务器本机 `curl http://127.0.0.1:8080/api/v1/server-info`，
-   没返回 JSON 说明服务本身没起来，先看日志（下条）。
+1. 在服务器本机 curl 监听地址的 server-info（如只监听 Tailscale
+   地址时 `curl http://$(tailscale ip -4):8080/api/v1/server-info`；
+   这时 curl `127.0.0.1` 连不上是正常的），没返回 JSON 说明服务
+   本身没起来，先看日志（下条）。
 2. 地址填对没有：要带协议头和端口，如 `http://100.x.y.z:8080`
    或 `https://relay.example.com`；不要在后面加 `/api/v1`
    （加了客户端也会自动剥掉，但别加路径以外的东西）。
@@ -100,7 +103,7 @@ relaydrop-cli unbind --device <设备ID> # 会要求确认，脚本里加 --yes
 
 ### 文件发不出去，提示配额/大小超限
 
-先看当前限制是多少：`curl http://127.0.0.1:8080/api/v1/server-info`
+先看当前限制是多少：`curl http://<监听地址>:8080/api/v1/server-info`
 看 `limits`，或 `relaydrop-cli status`。默认值：单文件 2 GiB、
 单次 4 GiB / 100 个文件、账号暂存配额 10 GiB。
 

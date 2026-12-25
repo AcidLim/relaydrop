@@ -27,3 +27,9 @@ packages/*/pubspec.lock
 .vscode/
 *.iml
 .DS_Store
+*.db-shm
+
+# 备份包与 Android 构建产物（永不入库）
+relaydrop-backup-*.tar.gz
+*.apk
+*.aab

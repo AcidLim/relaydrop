@@ -14,6 +14,7 @@
 //	RELAYDROP_ADDR        监听地址，默认 :8080
 //	RELAYDROP_DATA_DIR    数据目录（SQLite 文件所在），默认 ./data
 //	RELAYDROP_DB_PATH     数据库文件路径，默认 <data_dir>/relaydrop.db
+//	RELAYDROP_STAGING_DIR 暂存文件目录，默认 <data_dir>/staging
 //	RELAYDROP_SERVER_NAME server-info 里的名称，默认 RelayDrop
 //	RELAYDROP_TRUST_PROXY 位于可信反代后时设 1（限流取 X-Forwarded-For）
 //	RELAYDROP_MAX_FILE_SIZE / RELAYDROP_MAX_FILES_PER_TRANSFER /
@@ -41,9 +42,12 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/AcidLim/relaydrop/server/internal/auth"
 	"github.com/AcidLim/relaydrop/server/internal/devices"
 	"github.com/AcidLim/relaydrop/server/internal/httpapi"
+	"github.com/AcidLim/relaydrop/server/internal/storage"
 	"github.com/AcidLim/relaydrop/server/internal/store"
+	"github.com/AcidLim/relaydrop/server/internal/transfers"
 )
 
 // version 是服务端版本，server-info 的 server_version。
@@ -80,6 +84,7 @@ const usage = `usage:
 type config struct {
 	addr       string
 	dbPath     string
+	stagingDir string
 	serverName string
 	trustProxy bool
 	limits     httpapi.Limits
@@ -93,6 +98,7 @@ func loadConfig() (config, error) {
 	}
 	dataDir := envOr("RELAYDROP_DATA_DIR", "./data")
 	cfg.dbPath = envOr("RELAYDROP_DB_PATH", filepath.Join(dataDir, "relaydrop.db"))
+	cfg.stagingDir = envOr("RELAYDROP_STAGING_DIR", filepath.Join(dataDir, "staging"))
 	if v := os.Getenv("RELAYDROP_TRUST_PROXY"); v == "1" || strings.EqualFold(v, "true") {
 		cfg.trustProxy = true
 	}
@@ -179,6 +185,32 @@ func serve() error {
 	defer st.Close()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+
+	// 集成装配（M1）：传输服务与 T02 账号/设备共用同一 SQLite，
+	// 暂存文件落 staging 目录；限制与 server-info 的 limits 同源。
+	staging, err := storage.NewLocal(cfg.stagingDir)
+	if err != nil {
+		return err
+	}
+	transferStore := store.NewTransferStore(st.DB())
+	if err := transferStore.MigrateTransfers(context.Background()); err != nil {
+		return err
+	}
+	transferSvc := transfers.NewService(
+		transferStore, staging, nil,
+		transfers.Config{
+			MaxFileSize:         cfg.limits.MaxFileSize,
+			MaxFilesPerTransfer: cfg.limits.MaxFilesPerTransfer,
+			MaxTransferSize:     cfg.limits.MaxTransferSize,
+			StorageQuota:        cfg.limits.StorageQuota,
+			DefaultChunkSize:    cfg.limits.DefaultChunkSize,
+			MinChunkSize:        cfg.limits.MinChunkSize,
+			MaxChunkSize:        cfg.limits.MaxChunkSize,
+			Retention:           time.Duration(cfg.limits.RetentionDays) * 24 * time.Hour,
+			UploadTimeout:       time.Duration(cfg.limits.UploadTimeoutHours) * time.Hour,
+			CleanupInterval:     time.Hour,
+		})
+
 	mux := httpapi.NewMux(httpapi.Deps{
 		Devices: svc,
 		Logger:  logger,
@@ -188,8 +220,28 @@ func serve() error {
 			Limits:        cfg.limits,
 			TrustProxy:    cfg.trustProxy,
 		},
-		// OnDeviceRevoked: T03 落地后在此注入暂存文件清理。
+		OnDeviceRevoked: transferSvc.OnDeviceRevoked,
 	})
+
+	// 传输路由注册到子 mux，整体套 T02 认证中间件后挂到主 mux；
+	// CurrentDevice 把 auth.Principal 适配为 transfers.Principal。
+	transferMux := http.NewServeMux()
+	httpapi.RegisterTransferRoutes(transferMux, httpapi.TransferDeps{
+		Service: transferSvc,
+		CurrentDevice: func(r *http.Request) (transfers.Principal, bool) {
+			p, ok := auth.DeviceFromContext(r.Context())
+			if !ok {
+				return transfers.Principal{}, false
+			}
+			return transfers.Principal{
+				UserID: p.UserID, DeviceID: p.DeviceID, DeviceName: p.DeviceName,
+			}, true
+		},
+	})
+	authedTransfers := httpapi.RequireAuth(svc)(transferMux.ServeHTTP)
+	mux.HandleFunc("/api/v1/transfers", authedTransfers)
+	mux.HandleFunc("/api/v1/transfers/", authedTransfers)
+	mux.HandleFunc("/api/v1/inbox", authedTransfers)
 	srv := &http.Server{
 		Addr:    cfg.addr,
 		Handler: mux,
@@ -200,6 +252,7 @@ func serve() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go transferSvc.RunCleanupLoop(ctx, 0)
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 	logger.Info("relaydrop-server listening", "addr", cfg.addr, "db", cfg.dbPath, "version", version)

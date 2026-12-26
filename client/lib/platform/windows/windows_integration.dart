@@ -124,6 +124,14 @@ final class WindowsDesktopIntegration {
     }));
 
     await _tray.show(tooltip: _tooltip, menu: _menu);
+    if (!_tray.isRegistered) {
+      // Explorer 刚启动/重启时 NIM_ADD 可能暂时失败：稍后重试
+      // 一次，避免整会话没有托盘图标。
+      debugPrint('RelayDrop: tray register failed, retrying');
+      await Future<void>.delayed(const Duration(seconds: 1));
+      await _tray.show(tooltip: _tooltip, menu: _menu);
+      debugPrint('RelayDrop: tray registered=${_tray.isRegistered}');
+    }
     _trayReady = Future.value(_tray.isRegistered);
     await applyCloseToTrayPolicy();
     if (startHidden && !_tray.isRegistered) {

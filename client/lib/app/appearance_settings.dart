@@ -88,6 +88,10 @@ final class AppearanceSettingsStore {
       // 损坏按默认处理，下次保存会覆盖。
     } on FileSystemException {
       // 读不到按默认处理。
+    } catch (_) {
+      // 目录解析失败（如 path_provider 插件不可用，CI
+      // widget 测试环境）同样按默认处理：外观设置读不到
+      // 绝不能让 App 启动/测试崩掉。
     }
     return const AppearanceSettings();
   }
@@ -98,11 +102,16 @@ final class AppearanceSettingsStore {
     final result = _queue.then((_) async {
       final next = change(await _readFromDisk());
       _cache = next;
-      final file = await _file;
-      await file.parent.create(recursive: true);
-      final tmp = File('${file.path}.tmp');
-      await tmp.writeAsString(jsonEncode(next.toJson()), flush: true);
-      await tmp.rename(file.path);
+      try {
+        final file = await _file;
+        await file.parent.create(recursive: true);
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(jsonEncode(next.toJson()), flush: true);
+        await tmp.rename(file.path);
+      } catch (_) {
+        // 落盘失败（目录不可用等）保留内存状态，不抛错
+        // 拖垮设置页；下次保存再试。
+      }
       return next;
     });
     _queue = result.then((_) {}, onError: (_) {});

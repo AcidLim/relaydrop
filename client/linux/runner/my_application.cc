@@ -22,6 +22,9 @@ struct _MyApplication {
   gboolean close_to_tray;
   gboolean start_hidden;
   gboolean window_shown_once;
+  // 窗口被 hide 过（托盘驻留/静默启动）后，下次 map 时需要
+  // 强制 FlView 重新 map，见 remap_view_cb 说明。
+  gboolean needs_view_remap;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -32,17 +35,60 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
     // 静默启动（开机自启带 --hidden）：首帧不弹窗口，只进托盘。
     // 托盘不可用时 Dart 集成层会调 presentWindow 降级显示。
     g_message("RelayDrop: first-frame, start_hidden=true, keep hidden");
+    self->needs_view_remap = TRUE;
     return;
   }
   self->window_shown_once = TRUE;
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
 }
 
-// 强制 FlView 重绘。Wayland 下 gtk_widget_hide 后窗口表面
-// （xdg_toplevel + Flutter 的 subsurface）被销毁，重新 show
-// 时引擎可能以为内容没变、不再提交新帧，表现为窗口打开
-// 一直黑屏（Umbriel/Noctalia 真机复现）。show 后显式
-// queue_resize/queue_draw 并通知 Dart 强制刷一帧，双管齐下。
+// 托盘恢复黑屏根因（Flutter 3.50 已知问题，上游 #197829
+// 在 3.50 之后修复）：Wayland 下 gtk_widget_hide 会销毁顶层
+// 窗口的 wl_surface，Flutter 的渲染 subsurface 挂在旧表面
+// 上。引擎本应在 FlView 重新 map 时把 subsurface 迁到新
+// 表面（update_parent_surface），但子控件 map 时新顶层表面
+// 往往还没建好，迁移被跳过，之后再没人触发，窗口恢复后
+// mapped=true、尺寸正常却一直黑。PR #31 的 queue_draw/
+// queue_resize 救不了，因为 subsurface 根本不在新表面上。
+// 上游修法是监听顶层窗口 map-event 再迁移；我们改不了
+// 引擎，替代做法：顶层窗口 map 后把 FlView 子控件
+// hide/show 一次，强制其重新 map，此时新父表面已存在，
+// 引擎的 map 处理会把 subsurface 迁过去并请求新帧。
+static gboolean remap_view_cb(gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->view == nullptr || self->window == nullptr) {
+    return G_SOURCE_REMOVE;
+  }
+  GtkWidget* view_widget = GTK_WIDGET(self->view);
+  g_message("RelayDrop: remap view, window mapped=%s view mapped=%s",
+            gtk_widget_get_mapped(GTK_WIDGET(self->window)) ? "true"
+                                                             : "false",
+            gtk_widget_get_mapped(view_widget) ? "true" : "false");
+  gtk_widget_hide(view_widget);
+  gtk_widget_show(view_widget);
+  gtk_widget_grab_focus(view_widget);
+  gtk_widget_queue_resize(view_widget);
+  gtk_widget_queue_draw(GTK_WIDGET(self->window));
+  if (self->channel != nullptr) {
+    fl_method_channel_invoke_method(self->channel, "onWindowShown", nullptr,
+                                    nullptr, nullptr, nullptr);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+// 顶层窗口 map 后（新 wl_surface 已建好）再做 FlView remap。
+static gboolean window_map_event_cb(GtkWidget* widget,
+                                    GdkEvent* event,
+                                    gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->needs_view_remap) {
+    self->needs_view_remap = FALSE;
+    g_message("RelayDrop: window map-event, schedule view remap");
+    g_idle_add(remap_view_cb, self);
+  }
+  return FALSE;
+}
+
 static gboolean redraw_view_cb(gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
   if (self->view != nullptr) {
@@ -75,8 +121,13 @@ static void present_window(MyApplication* self) {
   if (self->view != nullptr) {
     gtk_widget_grab_focus(GTK_WIDGET(self->view));
   }
-  // 立即踢一脚，表面映射完成后再补一脚（Wayland configure
-  // 是异步的，太早的 queue_draw 可能落在旧表面上）。
+  // 正常路径：show 触发顶层 map-event，由它调度 FlView
+  // remap。若窗口其实已 mapped（map-event 不会再来）但仍
+  // 欠一次 remap，直接调度。
+  if (self->needs_view_remap && gtk_widget_get_mapped(window_widget)) {
+    self->needs_view_remap = FALSE;
+    g_idle_add(remap_view_cb, self);
+  }
   redraw_view_cb(self);
   g_timeout_add(120, redraw_view_cb, self);
 }
@@ -94,6 +145,7 @@ static void method_call_cb(FlMethodChannel* channel,
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (strcmp(name, "hideWindow") == 0) {
     if (self->window != nullptr) {
+      self->needs_view_remap = TRUE;
       gtk_widget_hide(GTK_WIDGET(self->window));
     }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
@@ -137,6 +189,7 @@ static gboolean delete_event_cb(GtkWidget* widget,
   if (!self->close_to_tray) {
     return FALSE;  // 默认行为：销毁窗口、退出应用。
   }
+  self->needs_view_remap = TRUE;
   gtk_widget_hide(widget);
   g_message("RelayDrop: hidden to tray");
   if (self->channel != nullptr) {
@@ -225,6 +278,9 @@ static void my_application_activate(GApplication* application) {
   // 信号继续传给引擎，走默认退出。
   g_signal_connect(window, "delete-event", G_CALLBACK(delete_event_cb),
                    self);
+  // 顶层 map 后触发 FlView remap（托盘恢复黑屏修复）。
+  g_signal_connect(window, "map-event", G_CALLBACK(window_map_event_cb),
+                   self);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
@@ -312,6 +368,7 @@ static void my_application_init(MyApplication* self) {
   self->close_to_tray = FALSE;
   self->start_hidden = FALSE;
   self->window_shown_once = FALSE;
+  self->needs_view_remap = FALSE;
 }
 
 MyApplication* my_application_new() {

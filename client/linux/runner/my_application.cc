@@ -61,6 +61,8 @@ static void method_call_cb(FlMethodChannel* channel,
     self->close_to_tray =
         args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_BOOL &&
         fl_value_get_bool(args);
+    g_message("RelayDrop: setCloseToTray=%s",
+              self->close_to_tray ? "true" : "false");
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (strcmp(name, "quit") == 0) {
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
@@ -89,6 +91,8 @@ static gboolean delete_event_cb(GtkWidget* widget,
                                 GdkEvent* event,
                                 gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
+  g_message("RelayDrop: delete-event, close_to_tray=%s",
+            self->close_to_tray ? "true" : "false");
   if (!self->close_to_tray) {
     return FALSE;  // 默认行为：销毁窗口、退出应用。
   }
@@ -138,8 +142,8 @@ static void setup_desktop_integration(MyApplication* self, FlView* view) {
   fl_method_channel_set_method_call_handler(self->channel, method_call_cb,
                                             self, nullptr);
 
-  g_signal_connect(self->window, "delete-event",
-                   G_CALLBACK(delete_event_cb), self);
+  // 注意：delete-event 不在这里连接，见 my_application_activate
+  // 里窗口创建后、FlView 创建前的连接与原因说明。
 
   static const GtkTargetEntry drop_targets[] = {
       {(gchar*)"text/uri-list", 0, 0},
@@ -167,6 +171,18 @@ static void my_application_activate(GApplication* application) {
   gtk_window_set_default_size(window, 1100, 760);
   gtk_widget_set_size_request(GTK_WIDGET(window), 640, 480);
   gtk_window_set_title(window, "RelayDrop");
+
+  // 关窗拦截必须在创建 FlView 之前连接 delete-event：
+  // Flutter 引擎的 FlView 在 realize/挂到窗口时也会给顶层窗口
+  // 连接自己的 delete-event 处理（关窗即销毁窗口并退出引擎），
+  // 且其返回值会截断信号发射。若等 setup_desktop_integration
+  // 再连接（旧代码），我们的处理永远轮不到执行，表现为
+  // 「托盘图标在、关窗却直接退出、托盘随之消失」。
+  // 先连接则我们先执行：close_to_tray 开时隐藏窗口并返回 TRUE
+  // 截断，引擎不感知关窗、进程驻留托盘；关时返回 FALSE，
+  // 信号继续传给引擎，走默认退出。
+  g_signal_connect(window, "delete-event", G_CALLBACK(delete_event_cb),
+                   self);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(

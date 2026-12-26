@@ -6,7 +6,9 @@
 /// 裸 Wayland 合成器如部分 Umbriel/Noctalia 配置可能没有）。
 /// 没有 watcher 时 [isSupported] 为 false、[show] 静默无操作，
 /// App 退化为普通窗口 + 桌面通知，不报错、不刷日志；
-/// 之后 watcher 出现（NameOwnerChanged）会自动补注册。
+/// 之后 watcher 出现（NameOwnerChanged）会自动补注册，
+/// 并经 [LinuxTray.onRegisteredChanged] 通知上层重新应用
+/// 关窗到托盘策略（否则托盘晚注册时关窗仍会直接退出）。
 library;
 
 import 'dart:async';
@@ -41,6 +43,8 @@ final class LinuxTray implements Tray {
 
   final _clicked = StreamController<void>.broadcast();
   final _menuSelected = StreamController<String>.broadcast();
+  final _registeredChanged = StreamController<bool>.broadcast();
+  Future<void>? _registering;
   StreamSubscription<DBusSignal>? _watcherSubscription;
 
   late final _itemObject = _StatusNotifierItemObject(this);
@@ -50,6 +54,21 @@ final class LinuxTray implements Tray {
 
   @override
   bool get isSupported => _supported;
+
+  /// 托盘图标是否已真正注册到 watcher（用户看得见、点得到）。
+  /// 关窗到托盘策略以此为准，而不是 [isSupported]（watcher
+  /// 存在但注册未完成/失败时隐藏窗口会让用户找不到入口）。
+  bool get isRegistered => _registered;
+
+  /// [isRegistered] 变化通知：watcher 晚出现补注册成功、
+  /// watcher 消失、注册失败时发出，上层据此重新应用关窗策略。
+  Stream<bool> get onRegisteredChanged => _registeredChanged.stream;
+
+  void _setRegistered(bool value) {
+    if (_registered == value) return;
+    _registered = value;
+    if (!_registeredChanged.isClosed) _registeredChanged.add(value);
+  }
 
   @override
   Stream<void> get onClicked => _clicked.stream;
@@ -109,6 +128,7 @@ final class LinuxTray implements Tray {
     await hide();
     await _clicked.close();
     await _menuSelected.close();
+    await _registeredChanged.close();
   }
 
   void _watchForWatcher() {
@@ -128,14 +148,24 @@ final class LinuxTray implements Tray {
       if (_supported && _wantShown && !_registered) {
         await _register();
       } else if (!_supported) {
-        // watcher 没了：图标随之消失，保留注册状态等它回来
-        // 时重新 Register（对象与 bus name 还在）。
-        _registered = false;
+        // watcher 没了：图标随之消失，保留对象与 bus name，
+        // 等它回来时重新 Register；同时通知上层关掉关窗拦截，
+        // 否则窗口隐藏后无托盘入口可恢复。
+        _setRegistered(false);
       }
     }, onError: (_) {});
   }
 
-  Future<void> _register() async {
+  Future<void> _register() {
+    // show() 与 NameOwnerChanged 可能并发触发注册，只跑一份，
+    // 否则重复 registerObject/requestName 会互相打架，
+    // 失败一方的清理还会把成功一方的注册拆掉。
+    return _registering ??= _registerOnce().whenComplete(() {
+      _registering = null;
+    });
+  }
+
+  Future<void> _registerOnce() async {
     final bus = _bus;
     if (bus == null || _registered) return;
     try {
@@ -152,8 +182,8 @@ final class LinuxTray implements Tray {
       );
       await watcher.callMethod(_watcherName, 'RegisterStatusNotifierItem',
           [DBusString(_busName)]).timeout(const Duration(seconds: 3));
-      _registered = true;
       _supported = true;
+      _setRegistered(true);
     } catch (_) {
       // 注册失败按不可用降级，不打扰用户。
       _supported = false;
@@ -163,7 +193,7 @@ final class LinuxTray implements Tray {
 
   Future<void> _unregister() async {
     final bus = _bus;
-    _registered = false;
+    _setRegistered(false);
     _objectsRegistered = false;
     if (bus == null) return;
     try {

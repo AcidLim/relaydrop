@@ -3,11 +3,14 @@
 ///
 /// 本类只依赖 platform_api 接口与回调，不 import app 层；
 /// composition root（lib/app/providers.dart）负责注入回调。
-/// 托盘不可用时自动降级：关窗不拦截（普通窗口行为）、
-/// 通知照常发，设置页能看到降级状态。
+/// 托盘未注册时自动降级：关窗不拦截（普通窗口行为、直接
+/// 退出），通知照常发，设置页能看到降级状态。托盘注册状态
+/// 后续变化（桌面壳晚启动、重启）时会重新应用关窗策略。
 library;
 
 import 'dart:async';
+
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import 'package:platform_api/platform_api.dart';
 
@@ -52,6 +55,8 @@ final class LinuxDesktopIntegration {
   final void Function(List<String> paths) _onFilesDropped;
 
   final List<StreamSubscription<Object?>> _subscriptions = [];
+  Timer? _policyRetryTimer;
+  int _policyRetries = 0;
   bool _started = false;
   int _pendingCount = 0;
 
@@ -107,6 +112,15 @@ final class LinuxDesktopIntegration {
       }
       unawaited(_window.presentWindow());
     }));
+    // 托盘注册状态变化（watcher 晚出现补注册、桌面壳重启后
+    // 图标消失/回来）时重新应用关窗策略。旧代码只在 start()
+    // 时应用一次：启动时托盘还没注册好，之后图标出现了，
+    // 关窗却仍直接退出、托盘随之消失。
+    _subscriptions.add(_tray.onRegisteredChanged.listen((registered) {
+      debugPrint('RelayDrop: tray registered=$registered');
+      _trayReady = Future.value(_tray.isSupported);
+      unawaited(applyCloseToTrayPolicy());
+    }));
     _subscriptions.add(_window.onFilesDropped.listen(_onFilesDropped));
     _subscriptions.add(_window.onCloseIntercepted.listen((_) {
       // 首次关窗到托盘时发一条通知说明 App 还在运行，
@@ -125,11 +139,28 @@ final class LinuxDesktopIntegration {
     await applyCloseToTrayPolicy();
   }
 
-  /// 按设置 + 托盘可用性应用关窗策略：
-  /// 设置开且托盘可用才拦截关窗，否则关窗即退出（降级）。
-  Future<void> applyCloseToTrayPolicy() async {
+  /// 按设置 + 托盘注册状态应用关窗策略：设置开且托盘图标
+  /// 已真正注册才拦截关窗（隐藏到托盘、进程驻留）；否则
+  /// 关窗即退出（无托盘环境降级，不把窗口藏到找不回来的
+  /// 地方）。送达 runner 失败时每秒重试（最多 5 次），避免策略
+  /// 静默丢失。
+  Future<void> applyCloseToTrayPolicy({bool isRetry = false}) async {
+    if (!isRetry) _policyRetries = 0;
     final settings = await _settings.load();
-    await _window.setCloseToTray(settings.closeToTray && _tray.isSupported);
+    final enabled = settings.closeToTray && _tray.isRegistered;
+    debugPrint(
+      'RelayDrop: close-to-tray=$enabled '
+      '(setting=${settings.closeToTray}, '
+      'trayRegistered=${_tray.isRegistered})',
+    );
+    final delivered = await _window.setCloseToTray(enabled);
+    _policyRetryTimer?.cancel();
+    if (!delivered && _policyRetries < 5) {
+      _policyRetries++;
+      _policyRetryTimer = Timer(const Duration(seconds: 1), () {
+        unawaited(applyCloseToTrayPolicy(isRetry: true));
+      });
+    }
   }
 
   /// 收件箱待接收数变化：更新托盘菜单/提示。
@@ -172,6 +203,7 @@ final class LinuxDesktopIntegration {
   }
 
   Future<void> dispose() async {
+    _policyRetryTimer?.cancel();
     for (final subscription in _subscriptions) {
       await subscription.cancel();
     }

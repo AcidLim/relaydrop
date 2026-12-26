@@ -31,6 +31,7 @@ import '../platform/linux/linux_platform.dart';
 import '../platform/windows/windows_platform.dart';
 import '../platform/local_files.dart';
 import '../platform/transfer_runner.dart';
+import 'appearance_settings.dart';
 import 'startup_args.dart';
 import 'system_accent.dart';
 
@@ -627,29 +628,70 @@ final serviceProvider = Provider<RelayDropService>((ref) {
 
 // ---- 主题 ----
 
-final themeModeProvider = NotifierProvider<ThemeModeNotifier, ThemeMode>(
-  ThemeModeNotifier.new,
+/// 外观设置存储（主题模式 + 跟随系统主题色，全平台落盘）。
+final appearanceSettingsStoreProvider = Provider<AppearanceSettingsStore>(
+  (ref) => AppearanceSettingsStore(),
 );
 
-final class ThemeModeNotifier extends Notifier<ThemeMode> {
-  @override
-  ThemeMode build() => ThemeMode.system;
+/// 外观设置页状态：加载完成前 loaded=false，设置页禁用开关，
+/// 避免闪默认值、也避免切换被加载读到的旧状态覆盖回去。
+final class AppearanceUiState {
+  const AppearanceUiState({
+    this.settings = const AppearanceSettings(),
+    this.loaded = false,
+  });
 
-  void set(ThemeMode mode) => state = mode;
+  final AppearanceSettings settings;
+  final bool loaded;
 }
+
+final appearanceProvider =
+    NotifierProvider<AppearanceNotifier, AppearanceUiState>(
+      AppearanceNotifier.new,
+    );
+
+final class AppearanceNotifier extends Notifier<AppearanceUiState> {
+  Future<void>? _loading;
+
+  @override
+  AppearanceUiState build() {
+    scheduleMicrotask(() => unawaited(_ensureLoaded()));
+    return const AppearanceUiState();
+  }
+
+  /// 首次加载只跑一次；切换前先等它完成（同桌面设置 PR #32）。
+  Future<void> _ensureLoaded() => _loading ??= _load();
+
+  Future<void> _load() async {
+    final settings = await ref.read(appearanceSettingsStoreProvider).load();
+    state = AppearanceUiState(settings: settings, loaded: true);
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) async {
+    await _ensureLoaded();
+    final next = await ref
+        .read(appearanceSettingsStoreProvider)
+        .update((c) => c.copyWith(themeMode: mode));
+    state = AppearanceUiState(settings: next, loaded: true);
+  }
+
+  Future<void> setFollowSystemColor(bool value) async {
+    await _ensureLoaded();
+    final next = await ref
+        .read(appearanceSettingsStoreProvider)
+        .update((c) => c.copyWith(followSystemColor: value));
+    state = AppearanceUiState(settings: next, loaded: true);
+  }
+}
+
+final themeModeProvider = Provider<ThemeMode>(
+  (ref) => ref.watch(appearanceProvider).settings.themeMode,
+);
 
 /// 是否跟随系统主题色（默认开；关掉用品牌色）。
-final followSystemColorProvider =
-    NotifierProvider<FollowSystemColorNotifier, bool>(
-  FollowSystemColorNotifier.new,
+final followSystemColorProvider = Provider<bool>(
+  (ref) => ref.watch(appearanceProvider).settings.followSystemColor,
 );
-
-final class FollowSystemColorNotifier extends Notifier<bool> {
-  @override
-  bool build() => true;
-
-  void set(bool value) => state = value;
-}
 
 /// 系统强调色（Android 动态取色 / Linux 桌面强调色），取不到为 null。
 final systemAccentColorProvider = FutureProvider<Color?>(
@@ -1000,11 +1042,11 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
   void onLoaded(List<T> items) {}
 
   ListPageState<T> _snapshot() => ListPageState<T>(
-        items: _items,
-        loading: _loading,
-        errorMessage: _errorMessage,
-        hasLoaded: _hasLoaded,
-      );
+    items: _items,
+    loading: _loading,
+    errorMessage: _errorMessage,
+    hasLoaded: _hasLoaded,
+  );
 
   @override
   ListPageState<T> build() {
@@ -1055,8 +1097,8 @@ abstract class _ListNotifier<T> extends Notifier<ListPageState<T>> {
 
 final devicesProvider =
     NotifierProvider<DevicesNotifier, ListPageState<Device>>(
-  DevicesNotifier.new,
-);
+      DevicesNotifier.new,
+    );
 
 final class DevicesNotifier extends _ListNotifier<Device> {
   @override
@@ -1104,14 +1146,17 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
       const DownloadUiState(phase: TransferPhase.downloading),
     );
     // T08：Android 接收期间前台服务保活 + 进度通知。
-    final lease =
-        await ref.read(androidBackgroundKeeperProvider)?.acquireForTask(
-              taskId: 'download-${transfer.id}',
-              reason: '正在接收文件',
-              payload: 'inbox',
-            );
+    final lease = await ref
+        .read(androidBackgroundKeeperProvider)
+        ?.acquireForTask(
+          taskId: 'download-${transfer.id}',
+          reason: '正在接收文件',
+          payload: 'inbox',
+        );
     try {
-      final rawOutcome = await ref.read(serviceProvider).acceptAndDownload(
+      final rawOutcome = await ref
+          .read(serviceProvider)
+          .acceptAndDownload(
             transfer: transfer,
             onProgress: (progress) {
               progressNotifier.set(
@@ -1250,8 +1295,8 @@ Future<DownloadOutcome> _publishAndroidDownloads(
 
 final downloadProgressProvider =
     NotifierProvider<DownloadProgressNotifier, Map<String, DownloadUiState>>(
-  DownloadProgressNotifier.new,
-);
+      DownloadProgressNotifier.new,
+    );
 
 final class DownloadProgressNotifier
     extends Notifier<Map<String, DownloadUiState>> {
@@ -1365,11 +1410,13 @@ final class SendState {
       cancelling: cancelling ?? this.cancelling,
       done: done ?? this.done,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
-      successMessage:
-          clearSuccess ? null : (successMessage ?? this.successMessage),
+      successMessage: clearSuccess
+          ? null
+          : (successMessage ?? this.successMessage),
       transferId: transferId ?? this.transferId,
-      resumeTransferId:
-          clearResume ? null : (resumeTransferId ?? this.resumeTransferId),
+      resumeTransferId: clearResume
+          ? null
+          : (resumeTransferId ?? this.resumeTransferId),
       pendingNotice: clearResume ? null : (pendingNotice ?? this.pendingNotice),
     );
   }
@@ -1479,12 +1526,13 @@ final class SendNotifier extends Notifier<SendState> {
       clearSuccess: true,
     );
     // T08：Android 发送期间前台服务保活 + 进度通知。
-    final lease =
-        await ref.read(androidBackgroundKeeperProvider)?.acquireForTask(
-              taskId: taskId,
-              reason: '正在发送 ${state.files.length} 个文件',
-              payload: 'send',
-            );
+    final lease = await ref
+        .read(androidBackgroundKeeperProvider)
+        ?.acquireForTask(
+          taskId: taskId,
+          reason: '正在发送 ${state.files.length} 个文件',
+          payload: 'send',
+        );
     try {
       await service.send(
         taskId: taskId,
@@ -1570,8 +1618,9 @@ final class SendNotifier extends Notifier<SendState> {
         sending: false,
         cancelling: false,
         done: false,
-        errorMessage:
-            cancelled ? '已取消发送，服务器暂存已清理。' : userMessageForError(error),
+        errorMessage: cancelled
+            ? '已取消发送，服务器暂存已清理。'
+            : userMessageForError(error),
         clearProgress: cancelled,
         clearResume: cancelled,
       );

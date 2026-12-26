@@ -1,10 +1,11 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  # 手动触发：Actions 页点 Run workflow 才跑，平时 push/PR 不自动跑。
   workflow_dispatch:
+  # 打 v 开头的 tag（如 v1.0.0）时自动构建并发 Release。
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -232,3 +233,39 @@ jobs:
           name: relaydrop-server-linux-amd64
           path: relaydrop-server-linux-amd64.tar.gz
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    # 只有打 tag 触发时才发版；手动 workflow_dispatch 只构建、不发版。
+    # 注意：if 条件里不能用 secrets 上下文，这里只判断 ref，合法。
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build-linux, build-windows, build-android, build-server]
+    runs-on: ubuntu-latest
+    permissions:
+      # 只有这个 job 能写仓库内容（创建 Release / 上传附件），
+      # 其余 job 保持只读。
+      contents: write
+    steps:
+      - name: 收集四个平台的构建产物
+        uses: actions/download-artifact@v4
+        with:
+          pattern: relaydrop-*
+          path: release-assets
+          merge-multiple: true
+      - name: 生成 SHA256 校验文件
+        working-directory: release-assets
+        run: |
+          ls -la
+          sha256sum relaydrop-android.apk relaydrop-linux-x64.tar.gz relaydrop-windows-x64.zip relaydrop-server-linux-amd64.tar.gz > checksums.txt
+          cat checksums.txt
+      - name: 创建 Release 并上传产物
+        uses: softprops/action-gh-release@v2
+        with:
+          # 自动生成 Release 说明（自上个 tag 以来的提交/PR 列表）
+          generate_release_notes: true
+          files: |
+            release-assets/relaydrop-android.apk
+            release-assets/relaydrop-linux-x64.tar.gz
+            release-assets/relaydrop-windows-x64.zip
+            release-assets/relaydrop-server-linux-amd64.tar.gz
+            release-assets/checksums.txt

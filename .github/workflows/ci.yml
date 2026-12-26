@@ -153,9 +153,26 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      # 当前 release 构建使用模板默认的 debug 签名
-      # （client/android/app/build.gradle.kts），仅供自用分发；
-      # 正式签名后续单独处理。
+      # 正式签名：Secrets 已配置时从 KEYSTORE_BASE64 还原密钥并生成
+      # key.properties（build.gradle.kts 检测到该文件即用正式签名）；
+      # 未配置时跳过此步，构建自动回退 debug 签名，不报错。
+      # 密钥与密码只经 GitHub Secrets 注入，永不入库、日志自动打码。
+      - name: 还原正式签名密钥（已配置 Secrets 时）
+        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > client/android/app/release.jks
+          cat > client/android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=release.jks
+          EOF
+          echo "已还原正式签名密钥"
       - name: 构建 Android release APK
         working-directory: client
         run: |
@@ -172,4 +189,40 @@ jobs:
         with:
           name: relaydrop-android
           path: relaydrop-android.apk
+          if-no-files-found: error
+
+  build-server:
+    name: Build Server (linux/amd64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - name: 构建服务端与 CLI 静态二进制
+        working-directory: server
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          mkdir -p ../relaydrop-server-linux-amd64
+          go build -trimpath -ldflags="-s -w" -o ../relaydrop-server-linux-amd64/relaydrop-server ./cmd/relaydrop-server
+          go build -trimpath -ldflags="-s -w" -o ../relaydrop-server-linux-amd64/relaydrop-cli ./cmd/relaydrop-cli
+      - name: 打包服务端产物
+        run: tar -czf relaydrop-server-linux-amd64.tar.gz relaydrop-server-linux-amd64
+      - name: 构建来源证明
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: relaydrop-server-linux-amd64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaydrop-server-linux-amd64
+          path: relaydrop-server-linux-amd64.tar.gz
           if-no-files-found: error

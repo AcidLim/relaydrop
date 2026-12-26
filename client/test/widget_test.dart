@@ -12,6 +12,7 @@ import 'package:relaydrop_client/app/app.dart';
 import 'package:relaydrop_client/app/fake_platform.dart';
 import 'package:relaydrop_client/app/providers.dart';
 import 'package:relaydrop_client/data/relaydrop_service.dart';
+import 'package:relaydrop_client/platform/default_platform.dart';
 import 'package:relaydrop_client/platform/transfer_runner.dart';
 
 import 'fake_backend.dart';
@@ -74,6 +75,17 @@ void main() {
           ),
           httpClientFactoryProvider.overrideWithValue(() => backend),
           heartbeatIntervalProvider.overrideWithValue(Duration.zero),
+          // 桌面/Android 集成与系统主题色会碰宿主机 D-Bus/进程
+          // （CI runner 有 session bus 时托盘探测留下 pending
+          // timer，6 个 widget 测试全挂）；UI 测试与宿主机隔离。
+          linuxIntegrationProvider.overrideWithValue(null),
+          windowsIntegrationProvider.overrideWithValue(null),
+          androidIntegrationProvider.overrideWithValue(null),
+          systemAccentColorProvider.overrideWith((ref) async => null),
+          // 文件选择走路径填写框，不碰 xdg-desktop-portal。
+          filePickerProvider.overrideWithValue(
+            PathEntryFilePicker(appNavigatorKey),
+          ),
         ],
         child: const RelayDropApp(),
       ),

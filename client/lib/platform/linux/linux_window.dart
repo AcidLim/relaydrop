@@ -13,6 +13,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding;
 
 final class LinuxWindowController {
   LinuxWindowController({MethodChannel? channel})
@@ -41,6 +42,11 @@ final class LinuxWindowController {
         if (paths.isNotEmpty) _droppedFiles.add(paths);
       case 'onCloseIntercepted':
         _closeIntercepted.add(null);
+      case 'onWindowShown':
+        // 从托盘恢复：Wayland 下 hide/show 后引擎可能不再
+        // 提交新帧导致黑屏，强制刷一帧（runner 侧同时
+        // queue_draw，见 my_application.cc redraw_view_cb）。
+        WidgetsBinding.instance.scheduleForcedFrame();
     }
   }
 

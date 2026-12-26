@@ -9,11 +9,14 @@ library;
 import 'package:platform_api/platform_api.dart';
 
 import 'windows_channel.dart';
+import 'windows_settings.dart';
 
 final class WindowsAutostart implements Autostart {
-  WindowsAutostart(this._channel);
+  WindowsAutostart(this._channel, {WindowsSettingsStore? settings})
+      : _settings = settings ?? WindowsSettingsStore();
 
   final WindowsChannel _channel;
+  final WindowsSettingsStore _settings;
 
   @override
   bool get isSupported => _channel.enabled;
@@ -25,6 +28,11 @@ final class WindowsAutostart implements Autostart {
 
   @override
   Future<void> setEnabled(bool enabled) async {
-    await _channel.invoke<bool>('autostartSetEnabled', enabled);
+    // 静默启动时注册表命令带 --hidden（runner 侧拼参数）。
+    final silent = (await _settings.load()).silentStart;
+    await _channel.invoke<bool>('autostartSetEnabled', {
+      'enabled': enabled,
+      'silent': silent,
+    });
   }
 }

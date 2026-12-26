@@ -229,6 +229,18 @@ class SettingsPage extends ConsumerWidget {
                   ),
                 ),
                 const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.visibility_off_outlined),
+                  title: const Text('静默启动'),
+                  subtitle: const Text('开机自启时只进托盘，不弹出窗口'),
+                  value: ref.watch(desktopUiProvider).silentStart,
+                  onChanged: (enabled) => unawaited(
+                    ref
+                        .read(desktopUiProvider.notifier)
+                        .setSilentStart(enabled),
+                  ),
+                ),
+                const Divider(height: 1),
                 FutureBuilder<bool>(
                   future: ref.watch(desktopTrayReadyProvider),
                   builder: (context, snapshot) {

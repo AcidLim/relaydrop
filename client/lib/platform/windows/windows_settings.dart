@@ -27,6 +27,7 @@ final class WindowsDesktopSettings {
   const WindowsDesktopSettings({
     this.downloadDirectoryPath,
     this.closeToTray = true,
+    this.silentStart = true,
   });
 
   /// 用户自定义接收目录（绝对路径）；null = 默认
@@ -37,16 +38,22 @@ final class WindowsDesktopSettings {
   /// 理由同 Linux：常驻才能及时收到新文件通知）。
   final bool closeToTray;
 
+  /// 静默启动：开机自启时只进托盘、不弹窗口（自启项带
+  /// --hidden 参数）。默认开；手动启动不受影响。
+  final bool silentStart;
+
   WindowsDesktopSettings copyWith({
     String? downloadDirectoryPath,
     bool clearDownloadDirectory = false,
     bool? closeToTray,
+    bool? silentStart,
   }) {
     return WindowsDesktopSettings(
       downloadDirectoryPath: clearDownloadDirectory
           ? null
           : (downloadDirectoryPath ?? this.downloadDirectoryPath),
       closeToTray: closeToTray ?? this.closeToTray,
+      silentStart: silentStart ?? this.silentStart,
     );
   }
 
@@ -54,6 +61,7 @@ final class WindowsDesktopSettings {
         if (downloadDirectoryPath != null)
           'download_directory': downloadDirectoryPath,
         'close_to_tray': closeToTray,
+        'silent_start': silentStart,
       };
 
   static WindowsDesktopSettings fromJson(Object? raw) {
@@ -64,6 +72,8 @@ final class WindowsDesktopSettings {
           dir is String && isWindowsAbsolutePath(dir) ? dir : null,
       closeToTray:
           raw['close_to_tray'] is bool ? raw['close_to_tray'] as bool : true,
+      silentStart:
+          raw['silent_start'] is bool ? raw['silent_start'] as bool : true,
     );
   }
 }

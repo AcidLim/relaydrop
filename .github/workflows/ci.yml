@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # 与本地开发/真机验证所用版本一致（client/pubspec.yaml 要求
+  # Flutter >= 3.47）。升级 Flutter 时同步改这里并重跑 CI。
+  FLUTTER_VERSION: "3.50.4"
+
+jobs:
+  go:
+    name: Go (server) vet/build/test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - run: go vet ./...
+      - run: go build ./...
+      - run: go test ./...
+
+  flutter-check:
+    name: Dart/Flutter analyze + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: 纯 Dart 包 analyze + test
+        run: |
+          for pkg in core_domain core_protocol core_transfer; do
+            echo "== packages/$pkg"
+            (cd "packages/$pkg" && dart pub get && dart analyze && dart test)
+          done
+          echo "== packages/platform_api (无测试，只 analyze)"
+          (cd packages/platform_api && dart pub get && dart analyze)
+      - name: design_system analyze + test
+        working-directory: packages/design_system
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: client analyze + test
+        working-directory: client
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  build-linux:
+    name: Build Linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Linux 桌面构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: 构建 Linux release
+        working-directory: client
+        run: |
+          flutter config --enable-linux-desktop
+          flutter pub get
+          flutter build linux --release
+      - name: 打包 bundle
+        run: tar -czf relaydrop-linux-x64.tar.gz -C client/build/linux/x64/release bundle
+      - name: 构建来源证明
+        # 私有仓库的 attestation 可能受 GitHub 计划限制；
+        # 失败不阻断产物交付，但会在日志中如实显示。
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: relaydrop-linux-x64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaydrop-linux-x64
+          path: relaydrop-linux-x64.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: 构建 Windows release
+        working-directory: client
+        run: |
+          flutter config --enable-windows-desktop
+          flutter pub get
+          flutter build windows --release
+      - name: 打包 Release 目录
+        shell: pwsh
+        run: Compress-Archive -Path client/build/windows/x64/runner/Release/* -DestinationPath relaydrop-windows-x64.zip
+      - name: 构建来源证明
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: relaydrop-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaydrop-windows-x64
+          path: relaydrop-windows-x64.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      # 当前 release 构建使用模板默认的 debug 签名
+      # （client/android/app/build.gradle.kts），仅供自用分发；
+      # 正式签名后续单独处理。
+      - name: 构建 Android release APK
+        working-directory: client
+        run: |
+          flutter pub get
+          flutter build apk --release
+      - name: 整理产物
+        run: cp client/build/app/outputs/flutter-apk/app-release.apk relaydrop-android.apk
+      - name: 构建来源证明
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: relaydrop-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relaydrop-android
+          path: relaydrop-android.apk
+          if-no-files-found: error

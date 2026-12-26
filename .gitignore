@@ -33,3 +33,8 @@ packages/*/pubspec.lock
 relaydrop-backup-*.tar.gz
 *.apk
 *.aab
+
+# Android 签名密钥（永不入库；client/android/.gitignore 亦有覆盖，此处双保险）
+key.properties
+*.jks
+*.keystore

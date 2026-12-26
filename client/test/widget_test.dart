@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:relaydrop_client/app/app.dart';
+import 'package:relaydrop_client/app/appearance_settings.dart';
 import 'package:relaydrop_client/app/fake_platform.dart';
 import 'package:relaydrop_client/app/providers.dart';
 import 'package:relaydrop_client/data/relaydrop_service.dart';
@@ -82,6 +83,14 @@ void main() {
           windowsIntegrationProvider.overrideWithValue(null),
           androidIntegrationProvider.overrideWithValue(null),
           systemAccentColorProvider.overrideWith((ref) async => null),
+          // 外观设置存临时目录：不碰宿主机 path_provider
+          // （CI 无插件实现，加载抛 MissingPluginException
+          // 曾让发送/收件箱 2 个测试挂掉）。
+          appearanceSettingsStoreProvider.overrideWithValue(
+            AppearanceSettingsStore(
+              directoryResolver: () async => tempDir,
+            ),
+          ),
           // 文件选择走路径填写框，不碰 xdg-desktop-portal。
           filePickerProvider.overrideWithValue(
             PathEntryFilePicker(appNavigatorKey),

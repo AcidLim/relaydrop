@@ -212,6 +212,76 @@ std::wstring CredentialTarget(const std::string& key) {
   return L"RelayDrop/" + Utf8ToWide(key);
 }
 
+// 托盘图标固定 GUID：Windows 以 GUID 识别图标身份，用户把
+// 图标从溢出区拖到任务栏的偏好能跨安装目录保留；只用
+// uID 时身份绑 exe 路径，CI 包解压到新目录会被当新图标
+// 默认藏进溢出区，看起来像没有托盘图标。
+constexpr GUID kTrayIconGuid = {0x7d3a9c41,
+                                0x5b2e,
+                                0x4f8a,
+                                {0x9c, 0x1d, 0x2e, 0x6a, 0x8b, 0x4f, 0x0d, 0x53}};
+
+// 代码生成托盘图标（仓库无 .ico 资产、二进制推不上来）：
+// 32x32 品牌色圆角方块 + 白色纸飞机三角。生成失败返回
+// nullptr，调用方回退系统默认图标。
+HICON CreateTrayIcon() {
+  constexpr int kSize = 32;
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = kSize;
+  info.bmiHeader.biHeight = -kSize;  // 自上而下
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HDC screen = GetDC(nullptr);
+  HBITMAP color = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits,
+                                   nullptr, 0);
+  ReleaseDC(nullptr, screen);
+  if (!color || !bits) {
+    if (color) DeleteObject(color);
+    return nullptr;
+  }
+  auto* pixels = static_cast<DWORD*>(bits);
+  for (int y = 0; y < kSize; ++y) {
+    for (int x = 0; x < kSize; ++x) {
+      // 圆角矩形（半径 7）内填品牌色 #0E7C86，外透明。
+      const int cx = x < 7 ? 7 : (x > kSize - 8 ? kSize - 8 : x);
+      const int cy = y < 7 ? 7 : (y > kSize - 8 ? kSize - 8 : y);
+      const int dx = x - cx;
+      const int dy = y - cy;
+      DWORD argb = 0x00000000;
+      if (dx * dx + dy * dy <= 49) {
+        argb = 0xFF0E7C86;
+        // 白色纸飞机：右上三角 + 左下折线，粗略多边形判定。
+        const bool wing = x >= 8 && x <= 24 && y >= 8 && y <= 24 &&
+                          (x - 8) + (y - 8) <= 16 && x - y >= -2;
+        const bool fold = x >= 10 && x <= 17 && y >= 15 && y <= 24 &&
+                          (y - 15) <= (x - 10);
+        if (wing || fold) argb = 0xFFFFFFFF;
+      }
+      pixels[y * kSize + x] = argb;
+    }
+  }
+  // 1bpp 掩码：全 0（用 alpha 通道决定透明）。
+  HBITMAP mask = CreateBitmap(kSize, kSize, 1, 1, nullptr);
+  ICONINFO icon_info{};
+  icon_info.fIcon = TRUE;
+  icon_info.hbmColor = color;
+  icon_info.hbmMask = mask;
+  HICON icon = CreateIconIndirect(&icon_info);
+  DeleteObject(color);
+  if (mask) DeleteObject(mask);
+  return icon;
+}
+
+void FillTrayIdentity(NOTIFYICONDATAW* data, HWND window) {
+  data->cbSize = sizeof(*data);
+  data->hWnd = window;
+  data->uID = kTrayIconId;
+  data->guidItem = kTrayIconGuid;
+}
+
 }  // namespace
 
 RelayDropChannel::RelayDropChannel(HWND window,
@@ -229,7 +299,10 @@ RelayDropChannel::RelayDropChannel(HWND window,
                  result) { HandleMethodCall(call, std::move(result)); });
 }
 
-RelayDropChannel::~RelayDropChannel() { RemoveTrayIcon(); }
+RelayDropChannel::~RelayDropChannel() {
+  RemoveTrayIcon();
+  if (tray_icon_) DestroyIcon(tray_icon_);
+}
 
 void RelayDropChannel::AttachDropTarget(HWND flutter_view) {
   if (!flutter_view) return;
@@ -245,26 +318,31 @@ void RelayDropChannel::NotifyDart(const std::string& method,
 }
 
 bool RelayDropChannel::AddOrUpdateTrayIcon() {
+  if (!tray_icon_) tray_icon_ = CreateTrayIcon();
   NOTIFYICONDATAW data{};
-  data.cbSize = sizeof(data);
-  data.hWnd = window_;
-  data.uID = kTrayIconId;
-  data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  FillTrayIdentity(&data, window_);
+  data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
   data.uCallbackMessage = kTrayCallbackMessage;
-  // 仓库暂无正式 .ico 图标资产（快照推送只支持文本文件），
-  // 先用系统默认应用图标；图标落地后改为 LoadIcon 资源。
-  data.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+  data.hIcon = tray_icon_ ? tray_icon_
+                          : LoadIconW(nullptr, IDI_APPLICATION);
   CopyToBuffer(data.szTip, ARRAYSIZE(data.szTip), tooltip_);
   DWORD message = tray_visible_ ? NIM_MODIFY : NIM_ADD;
-  if (Shell_NotifyIconW(message, &data)) {
+  bool ok = Shell_NotifyIconW(message, &data) != FALSE;
+  if (!ok && message == NIM_MODIFY) {
+    // 图标可能已被 Explorer 重启清掉：MODIFY 失败时补一次 ADD。
+    ok = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+  }
+  if (ok) {
+    // 声明回调版本 4：lParam 低字是事件、高字是图标 ID。
+    NOTIFYICONDATAW version{};
+    FillTrayIdentity(&version, window_);
+    version.uFlags = NIF_GUID;
+    version.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &version);
     tray_visible_ = true;
     return true;
   }
-  // 图标可能已被 Explorer 重启清掉：MODIFY 失败时补一次 ADD。
-  if (message == NIM_MODIFY && Shell_NotifyIconW(NIM_ADD, &data)) {
-    tray_visible_ = true;
-    return true;
-  }
+  OutputDebugStringW(L"RelayDrop: Shell_NotifyIcon NIM_ADD failed\n");
   tray_visible_ = false;
   return false;
 }
@@ -272,9 +350,8 @@ bool RelayDropChannel::AddOrUpdateTrayIcon() {
 void RelayDropChannel::RemoveTrayIcon() {
   if (!tray_visible_) return;
   NOTIFYICONDATAW data{};
-  data.cbSize = sizeof(data);
-  data.hWnd = window_;
-  data.uID = kTrayIconId;
+  FillTrayIdentity(&data, window_);
+  data.uFlags = NIF_GUID;
   Shell_NotifyIconW(NIM_DELETE, &data);
   tray_visible_ = false;
 }
@@ -331,7 +408,7 @@ std::optional<LRESULT> RelayDropChannel::HandleMessage(HWND window,
                                                        WPARAM wparam,
                                                        LPARAM lparam) {
   if (message == kTrayCallbackMessage) {
-    UINT event = static_cast<UINT>(lparam);
+    UINT event = LOWORD(lparam);  // NOTIFYICON_VERSION_4 打包格式
     if (event == WM_LBUTTONUP) {
       NotifyDart("onTrayClicked", flutter::EncodableValue());
     } else if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) {
@@ -434,10 +511,8 @@ void RelayDropChannel::HandleMethodCall(
     if (!tray_visible_) AddOrUpdateTrayIcon();
     last_notification_payload_ = StringArg(arguments, "payload");
     NOTIFYICONDATAW data{};
-    data.cbSize = sizeof(data);
-    data.hWnd = window_;
-    data.uID = kTrayIconId;
-    data.uFlags = NIF_INFO;
+    FillTrayIdentity(&data, window_);
+    data.uFlags = NIF_INFO | NIF_GUID;
     data.dwInfoFlags = NIIF_INFO;
     CopyToBuffer(data.szInfoTitle, ARRAYSIZE(data.szInfoTitle),
                  Utf8ToWide(StringArg(arguments, "title")));

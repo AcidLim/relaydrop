@@ -58,6 +58,7 @@ class RelayDropChannel {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
 
   bool tray_visible_ = false;
+  HICON tray_icon_ = nullptr;  // 代码生成的托盘图标，析构释放
   bool close_to_tray_ = false;
   std::wstring tooltip_ = L"RelayDrop";
   std::vector<TrayMenuItem> menu_;

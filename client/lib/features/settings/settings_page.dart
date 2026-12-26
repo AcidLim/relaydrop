@@ -62,8 +62,8 @@ class SettingsPage extends ConsumerWidget {
                     serverInfo?.websocketEnabled == false
                         ? '服务端不支持，新文件靠定时刷新提示'
                         : session?.realtimeConnected == true
-                        ? '已连接，新文件到达立即提示'
-                        : '未连接，暂时靠定时刷新提示（自动重连中）',
+                            ? '已连接，新文件到达立即提示'
+                            : '未连接，暂时靠定时刷新提示（自动重连中）',
                   ),
                 ),
                 const Divider(height: 1),
@@ -140,8 +140,8 @@ class SettingsPage extends ConsumerWidget {
                     );
                   },
                 ),
-              // T09：Linux 可改接收目录（portal 目录选择器）。
-              if (ref.watch(linuxSettingsStoreProvider) != null) ...[
+              // 桌面（Linux/Windows）可改接收目录（系统目录选择器）。
+              if (ref.watch(desktopSettingsSupportedProvider)) ...[
                 const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.drive_folder_upload_outlined),
@@ -150,21 +150,17 @@ class SettingsPage extends ConsumerWidget {
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => unawaited(
                     ref
-                        .read(linuxDesktopUiProvider.notifier)
+                        .read(desktopUiProvider.notifier)
                         .pickDownloadDirectory(),
                   ),
                 ),
-                if (ref
-                        .watch(linuxDesktopUiProvider)
-                        .settings
-                        .downloadDirectoryPath !=
-                    null)
+                if (ref.watch(desktopUiProvider).downloadDirectoryPath != null)
                   ListTile(
                     leading: const Icon(Icons.restart_alt_outlined),
                     title: const Text('恢复默认保存目录'),
                     onTap: () => unawaited(
                       ref
-                          .read(linuxDesktopUiProvider.notifier)
+                          .read(desktopUiProvider.notifier)
                           .setDownloadDirectory(null),
                     ),
                   ),
@@ -199,8 +195,8 @@ class SettingsPage extends ConsumerWidget {
                       onTap: ignoring
                           ? null
                           : () => unawaited(
-                              integration.requestIgnoreBatteryOptimizations(),
-                            ),
+                                integration.requestIgnoreBatteryOptimizations(),
+                              ),
                     );
                   },
                 ),
@@ -214,7 +210,7 @@ class SettingsPage extends ConsumerWidget {
             ),
           ),
         ],
-        // T09：Linux 桌面 section（自启/托盘/token 后端），
+        // 桌面 section（Linux/Windows：自启/托盘/token 后端），
         // 其他平台整段隐藏（走能力探测，不写平台分支文案）。
         if (ref.watch(autostartProvider).isSupported) ...[
           const SizedBox(height: RdSpacing.lg),
@@ -226,17 +222,15 @@ class SettingsPage extends ConsumerWidget {
                 SwitchListTile(
                   secondary: const Icon(Icons.rocket_launch_outlined),
                   title: const Text('开机自启'),
-                  subtitle: const Text('登录桌面后自动启动 RelayDrop'),
-                  value: ref.watch(linuxDesktopUiProvider).autostartEnabled,
+                  subtitle: const Text('登录系统后自动启动 RelayDrop'),
+                  value: ref.watch(desktopUiProvider).autostartEnabled,
                   onChanged: (enabled) => unawaited(
-                    ref
-                        .read(linuxDesktopUiProvider.notifier)
-                        .setAutostart(enabled),
+                    ref.read(desktopUiProvider.notifier).setAutostart(enabled),
                   ),
                 ),
                 const Divider(height: 1),
                 FutureBuilder<bool>(
-                  future: ref.watch(linuxIntegrationProvider)?.trayReady,
+                  future: ref.watch(desktopTrayReadyProvider),
                   builder: (context, snapshot) {
                     final trayAvailable = snapshot.data ?? false;
                     return SwitchListTile(
@@ -244,21 +238,18 @@ class SettingsPage extends ConsumerWidget {
                       title: const Text('关闭窗口时最小化到托盘'),
                       subtitle: Text(
                         snapshot.hasData && !trayAvailable
-                            ? '当前桌面没有托盘（StatusNotifier 不可用），'
-                                  '已降级为关窗即退出；新文件仍会发桌面通知'
+                            ? '当前系统托盘不可用，'
+                                '已降级为关窗即退出；新文件仍会发通知'
                             : '保持后台运行以便及时收到新文件通知，'
-                                  '从托盘菜单可真正退出',
+                                '从托盘菜单可真正退出',
                       ),
-                      value: ref
-                          .watch(linuxDesktopUiProvider)
-                          .settings
-                          .closeToTray,
+                      value: ref.watch(desktopUiProvider).closeToTray,
                       onChanged: trayAvailable
                           ? (enabled) => unawaited(
-                              ref
-                                  .read(linuxDesktopUiProvider.notifier)
-                                  .setCloseToTray(enabled),
-                            )
+                                ref
+                                    .read(desktopUiProvider.notifier)
+                                    .setCloseToTray(enabled),
+                              )
                           : null,
                     );
                   },
@@ -267,10 +258,7 @@ class SettingsPage extends ConsumerWidget {
                 ListTile(
                   leading: const Icon(Icons.key_outlined),
                   title: const Text('凭证存储'),
-                  subtitle: Text(
-                    ref.watch(linuxSecureStorageProvider)?.backendLabel ??
-                        '本地文件（0600 权限）',
-                  ),
+                  subtitle: Text(ref.watch(secureStorageBackendLabelProvider)),
                 ),
               ],
             ),
@@ -317,7 +305,7 @@ class SettingsPage extends ConsumerWidget {
         const Card(
           child: ListTile(
             leading: Icon(Icons.swap_horiz_outlined),
-            title: Text('RelayDrop 0.1.0'),
+            title: Text('RelayDrop 1.0.0'),
             subtitle: Text('自托管多端文件传输 · 给设备发快递，服务器是驿站'),
           ),
         ),

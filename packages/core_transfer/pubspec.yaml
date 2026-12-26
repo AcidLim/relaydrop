@@ -1,7 +1,7 @@
 name: core_transfer
 description: 分块上传/下载引擎：续传、哈希、队列，可在独立 isolate 中运行。纯 Dart，不依赖 Flutter。
 publish_to: "none"
-version: 0.1.0
+version: 1.0.0
 
 environment:
   sdk: ">=3.5.0 <4.0.0"

@@ -63,21 +63,21 @@ packages:
       path: "../packages/core_domain"
       relative: true
     source: path
-    version: "0.1.0"
+    version: "1.0.0"
   core_protocol:
     dependency: "direct main"
     description:
       path: "../packages/core_protocol"
       relative: true
     source: path
-    version: "0.1.0"
+    version: "1.0.0"
   core_transfer:
     dependency: "direct main"
     description:
       path: "../packages/core_transfer"
       relative: true
     source: path
-    version: "0.1.0"
+    version: "1.0.0"
   crypto:
     dependency: transitive
     description:
@@ -108,7 +108,7 @@ packages:
       path: "../packages/design_system"
       relative: true
     source: path
-    version: "0.1.0"
+    version: "1.0.0"
   fake_async:
     dependency: transitive
     description:
@@ -394,7 +394,7 @@ packages:
       path: "../packages/platform_api"
       relative: true
     source: path
-    version: "0.1.0"
+    version: "1.0.0"
   plugin_platform_interface:
     dependency: transitive
     description:

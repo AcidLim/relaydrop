@@ -63,7 +63,7 @@ import (
 
 // version 是服务端版本，server-info 的 server_version。
 // 发布构建可用 -ldflags "-X main.version=x.y.z" 注入。
-var version = "0.1.0"
+var version = "1.0.0"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {

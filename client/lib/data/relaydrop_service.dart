@@ -26,7 +26,7 @@ import 'session_store.dart';
 const String clientProtocolVersion = '1.1';
 
 /// 客户端版本（绑定时上报 app_version）。
-const String clientAppVersion = '0.1.0';
+const String clientAppVersion = '1.0.0';
 
 /// 规范化用户填写的服务器地址：无 scheme 时补 https://，
 /// 去掉末尾斜杠与 query/fragment，保留反代路径前缀。

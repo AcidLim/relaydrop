@@ -28,6 +28,7 @@ import '../data/session_store.dart';
 import '../platform/android/android_platform.dart';
 import '../platform/default_platform.dart';
 import '../platform/linux/linux_platform.dart';
+import '../platform/windows/windows_platform.dart';
 import '../platform/local_files.dart';
 import '../platform/transfer_runner.dart';
 import 'system_accent.dart';
@@ -40,10 +41,21 @@ final appNavigatorKey = GlobalKey<NavigatorState>();
 // Secret Service token、托盘/通知/自启）；
 // T08：Android 用 platform/android/ 的实现（SAF 选文件、
 // 分享 Intent、通知/前台服务、Keystore token、下载发布）；
+// Windows 用 platform/windows/ 的实现（系统文件对话框、
+// 凭据管理器、托盘/通知/自启，runner 通道 relaydrop/windows）；
 // 其他平台保持 T07 通用实现与无操作降级。
 
 bool get _isLinux => Platform.isLinux;
 bool get _isAndroid => Platform.isAndroid;
+bool get _isWindows => Platform.isWindows;
+bool get _isDesktop => _isLinux || _isWindows;
+
+/// Windows runner 通道单例（全部 Windows 组件共用一份 handler）。
+final windowsChannelProvider = Provider<WindowsChannel>((ref) {
+  final channel = WindowsChannel();
+  ref.onDispose(() => unawaited(channel.dispose()));
+  return channel;
+});
 
 /// Android 平台枢纽（单例）；非 Android 为 null。
 final androidPlatformProvider = Provider<AndroidPlatform?>((ref) {
@@ -83,7 +95,14 @@ final filePickerProvider = Provider<FilePicker>((ref) {
   final fallback = PathEntryFilePicker(appNavigatorKey);
   final android = ref.watch(androidPlatformProvider);
   if (android != null) return AndroidFilePicker(android);
-  return _isLinux ? LinuxPortalFilePicker(fallback: fallback) : fallback;
+  if (_isLinux) return LinuxPortalFilePicker(fallback: fallback);
+  if (_isWindows) {
+    return WindowsFilePicker(
+      channel: ref.watch(windowsChannelProvider),
+      fallback: fallback,
+    );
+  }
+  return fallback;
 });
 
 /// Linux 安全存储实例（设置页展示实际后端用）；非 Linux 为 null。
@@ -97,9 +116,30 @@ final linuxSecureStorageProvider = Provider<LinuxSecureStorage?>(
       : null,
 );
 
+/// Windows 安全存储实例（凭据管理器 + 文件降级）；非 Windows 为 null。
+final windowsSecureStorageProvider = Provider<WindowsSecureStorage?>(
+  (ref) => _isWindows
+      ? WindowsSecureStorage(
+          channel: ref.watch(windowsChannelProvider),
+          fallback: FileSecureStorage(
+            directoryResolver: defaultSecureStorageDirectory,
+          ),
+        )
+      : null,
+);
+
+/// 设置页展示的凭证存储后端说明（按平台取实际后端）。
+final secureStorageBackendLabelProvider = Provider<String>((ref) {
+  return ref.watch(linuxSecureStorageProvider)?.backendLabel ??
+      ref.watch(windowsSecureStorageProvider)?.backendLabel ??
+      '本地文件（应用私有目录）';
+});
+
 final secureStorageProvider = Provider<SecureStorage>((ref) {
   final linux = ref.watch(linuxSecureStorageProvider);
   if (linux != null) return linux;
+  final windows = ref.watch(windowsSecureStorageProvider);
+  if (windows != null) return windows;
   final fileStorage = FileSecureStorage(
     directoryResolver: defaultSecureStorageDirectory,
   );
@@ -116,33 +156,55 @@ final linuxSettingsStoreProvider = Provider<LinuxSettingsStore?>(
   (ref) => _isLinux ? LinuxSettingsStore() : null,
 );
 
+/// Windows 桌面设置存储；非 Windows 为 null。
+final windowsSettingsStoreProvider = Provider<WindowsSettingsStore?>(
+  (ref) => _isWindows ? WindowsSettingsStore() : null,
+);
+
+/// 当前桌面平台是否支持改接收目录等桌面设置（设置页显隐用）。
+final desktopSettingsSupportedProvider = Provider<bool>(
+  (ref) =>
+      ref.watch(linuxSettingsStoreProvider) != null ||
+      ref.watch(windowsSettingsStoreProvider) != null,
+);
+
 /// 接收文件目录解析器（测试可覆盖为临时目录）。
 /// Linux 上优先用户在设置里选的目录，否则默认下载目录/RelayDrop。
 final downloadDirectoryProvider = Provider<Future<Directory> Function()>((ref) {
   // Android：先落应用私有暂存目录做 .part 续传与哈希校验，
   // 全部成功后发布到用户可见的下载/RelayDrop（见收件箱接线）。
   if (_isAndroid) return androidStagingDownloadDirectory;
-  final store = ref.watch(linuxSettingsStoreProvider);
-  if (store == null) return defaultDownloadDirectory;
+  final linuxStore = ref.watch(linuxSettingsStoreProvider);
+  final windowsStore = ref.watch(windowsSettingsStoreProvider);
+  if (linuxStore == null && windowsStore == null) {
+    return defaultDownloadDirectory;
+  }
   return () async {
-    final settings = await store.load();
-    final custom = settings.downloadDirectoryPath;
+    final custom = linuxStore != null
+        ? (await linuxStore.load()).downloadDirectoryPath
+        : (await windowsStore!.load()).downloadDirectoryPath;
     if (custom != null) return Directory(custom);
     return defaultDownloadDirectory();
   };
 });
 
-final trayProvider = Provider<Tray>(
-  (ref) => _isLinux ? LinuxTray() : const UnsupportedTray(),
-);
+final trayProvider = Provider<Tray>((ref) {
+  if (_isLinux) return LinuxTray();
+  if (_isWindows) return WindowsTray(ref.watch(windowsChannelProvider));
+  return const UnsupportedTray();
+});
 
-final desktopNotifierProvider = Provider<platform_api.Notifier>(
-  (ref) => _isLinux ? LinuxNotifier() : const UnsupportedNotifier(),
-);
+final desktopNotifierProvider = Provider<platform_api.Notifier>((ref) {
+  if (_isLinux) return LinuxNotifier();
+  if (_isWindows) return WindowsNotifier(ref.watch(windowsChannelProvider));
+  return const UnsupportedNotifier();
+});
 
-final autostartProvider = Provider<Autostart>(
-  (ref) => _isLinux ? LinuxAutostart() : const UnsupportedAutostart(),
-);
+final autostartProvider = Provider<Autostart>((ref) {
+  if (_isLinux) return LinuxAutostart();
+  if (_isWindows) return WindowsAutostart(ref.watch(windowsChannelProvider));
+  return const UnsupportedAutostart();
+});
 
 /// Linux 桌面集成（托盘/通知/拖拽/窗口 glue）；非 Linux 为 null。
 /// app.dart 监听本 provider 以确保启动时完成探测与托盘注册。
@@ -161,6 +223,57 @@ final linuxIntegrationProvider = Provider<LinuxDesktopIntegration?>((ref) {
   ref.onDispose(() => unawaited(integration.dispose()));
   unawaited(integration.start());
   return integration;
+});
+
+/// Windows 桌面集成（同 Linux 版职责）；非 Windows 为 null。
+final windowsIntegrationProvider = Provider<WindowsDesktopIntegration?>((ref) {
+  if (!_isWindows) return null;
+  final integration = WindowsDesktopIntegration(
+    tray: ref.watch(trayProvider) as WindowsTray,
+    notifier: ref.watch(desktopNotifierProvider) as WindowsNotifier,
+    window: WindowsWindowController(ref.watch(windowsChannelProvider)),
+    settings: ref.watch(windowsSettingsStoreProvider)!,
+    onOpenHome: () => ref.read(navIndexProvider.notifier).select(0),
+    onOpenInbox: () => ref.read(navIndexProvider.notifier).select(2),
+    onOpenSent: () => ref.read(navIndexProvider.notifier).select(3),
+    onFilesDropped: (paths) => unawaited(_handleDroppedFiles(ref, paths)),
+  );
+  ref.onDispose(() => unawaited(integration.dispose()));
+  unawaited(integration.start());
+  return integration;
+});
+
+// ---- 桌面集成统一调度（Linux/Windows 二选一，非桌面无操作） ----
+
+Future<void> desktopUpdatePendingCount(Ref ref, int count) async {
+  await ref.read(linuxIntegrationProvider)?.updatePendingCount(count);
+  await ref.read(windowsIntegrationProvider)?.updatePendingCount(count);
+}
+
+Future<void> desktopNotifyNewFiles(Ref ref, int pendingCount) async {
+  await ref.read(linuxIntegrationProvider)?.notifyNewFiles(pendingCount);
+  await ref.read(windowsIntegrationProvider)?.notifyNewFiles(pendingCount);
+}
+
+Future<void> desktopNotifySendCompleted(Ref ref) async {
+  await ref.read(linuxIntegrationProvider)?.notifySendCompleted();
+  await ref.read(windowsIntegrationProvider)?.notifySendCompleted();
+}
+
+Future<void> desktopNotifyDownloadCompleted(Ref ref, String summary) async {
+  await ref.read(linuxIntegrationProvider)?.notifyDownloadCompleted(summary);
+  await ref.read(windowsIntegrationProvider)?.notifyDownloadCompleted(summary);
+}
+
+Future<void> desktopApplyCloseToTrayPolicy(Ref ref) async {
+  await ref.read(linuxIntegrationProvider)?.applyCloseToTrayPolicy();
+  await ref.read(windowsIntegrationProvider)?.applyCloseToTrayPolicy();
+}
+
+/// 托盘是否已注册（设置页展示降级状态）；非桌面为 null。
+final desktopTrayReadyProvider = Provider<Future<bool>?>((ref) {
+  return ref.watch(linuxIntegrationProvider)?.trayReady ??
+      ref.watch(windowsIntegrationProvider)?.trayReady;
 });
 
 /// Android 集成（分享入口/通知点击/前台通知取消/电池引导）；
@@ -305,84 +418,125 @@ Future<void> _handleDroppedFiles(Ref ref, List<String> paths) async {
   ref.read(navIndexProvider.notifier).select(1);
 }
 
-/// Linux 桌面设置页状态：接收目录、关窗到托盘、开机自启。
-final class LinuxDesktopUiState {
-  const LinuxDesktopUiState({
-    this.settings = const LinuxDesktopSettings(),
+/// 桌面设置页状态（Linux/Windows 共用）：接收目录、关窗到
+/// 托盘、开机自启。底层存储按平台分开（LinuxSettingsStore /
+/// WindowsSettingsStore），这里只暴露平台无关的字段。
+final class DesktopUiState {
+  const DesktopUiState({
+    this.downloadDirectoryPath,
+    this.closeToTray = true,
     this.autostartEnabled = false,
     this.loaded = false,
   });
 
-  final LinuxDesktopSettings settings;
+  final String? downloadDirectoryPath;
+  final bool closeToTray;
   final bool autostartEnabled;
   final bool loaded;
+
+  DesktopUiState copyWith({
+    String? downloadDirectoryPath,
+    bool clearDownloadDirectory = false,
+    bool? closeToTray,
+    bool? autostartEnabled,
+    bool? loaded,
+  }) {
+    return DesktopUiState(
+      downloadDirectoryPath: clearDownloadDirectory
+          ? null
+          : (downloadDirectoryPath ?? this.downloadDirectoryPath),
+      closeToTray: closeToTray ?? this.closeToTray,
+      autostartEnabled: autostartEnabled ?? this.autostartEnabled,
+      loaded: loaded ?? this.loaded,
+    );
+  }
 }
 
-final linuxDesktopUiProvider =
-    NotifierProvider<LinuxDesktopUiNotifier, LinuxDesktopUiState>(
-  LinuxDesktopUiNotifier.new,
+final desktopUiProvider = NotifierProvider<DesktopUiNotifier, DesktopUiState>(
+  DesktopUiNotifier.new,
 );
 
-final class LinuxDesktopUiNotifier extends Notifier<LinuxDesktopUiState> {
+final class DesktopUiNotifier extends Notifier<DesktopUiState> {
   @override
-  LinuxDesktopUiState build() {
-    if (_isLinux) scheduleMicrotask(() => unawaited(_load()));
-    return const LinuxDesktopUiState();
+  DesktopUiState build() {
+    if (_isDesktop) scheduleMicrotask(() => unawaited(_load()));
+    return const DesktopUiState();
   }
 
   Future<void> _load() async {
-    final store = ref.read(linuxSettingsStoreProvider);
-    if (store == null) return;
-    final settings = await store.load();
-    final autostart = await ref.read(autostartProvider).isEnabled();
-    state = LinuxDesktopUiState(
-      settings: settings,
-      autostartEnabled: autostart,
+    final linuxStore = ref.read(linuxSettingsStoreProvider);
+    final windowsStore = ref.read(windowsSettingsStoreProvider);
+    if (linuxStore == null && windowsStore == null) return;
+    final downloadDirectoryPath = linuxStore != null
+        ? (await linuxStore.load()).downloadDirectoryPath
+        : (await windowsStore!.load()).downloadDirectoryPath;
+    final closeToTray = linuxStore != null
+        ? (await linuxStore.load()).closeToTray
+        : (await windowsStore!.load()).closeToTray;
+    state = DesktopUiState(
+      downloadDirectoryPath: downloadDirectoryPath,
+      closeToTray: closeToTray,
+      autostartEnabled: await ref.read(autostartProvider).isEnabled(),
       loaded: true,
     );
   }
 
   Future<void> setDownloadDirectory(String? path) async {
-    final store = ref.read(linuxSettingsStoreProvider);
-    if (store == null) return;
-    final settings = await store.update(
-      (current) => path == null
-          ? current.copyWith(clearDownloadDirectory: true)
-          : current.copyWith(downloadDirectoryPath: path),
-    );
-    state = LinuxDesktopUiState(
-      settings: settings,
-      autostartEnabled: state.autostartEnabled,
+    final linuxStore = ref.read(linuxSettingsStoreProvider);
+    final windowsStore = ref.read(windowsSettingsStoreProvider);
+    if (linuxStore != null) {
+      await linuxStore.update(
+        (current) => path == null
+            ? current.copyWith(clearDownloadDirectory: true)
+            : current.copyWith(downloadDirectoryPath: path),
+      );
+    } else if (windowsStore != null) {
+      await windowsStore.update(
+        (current) => path == null
+            ? current.copyWith(clearDownloadDirectory: true)
+            : current.copyWith(downloadDirectoryPath: path),
+      );
+    } else {
+      return;
+    }
+    state = state.copyWith(
+      downloadDirectoryPath: path,
+      clearDownloadDirectory: path == null,
       loaded: true,
     );
   }
 
-  /// 弹 portal 目录选择器选接收目录；取消则不变。
+  /// 弹系统目录选择器选接收目录；取消则不变。
   Future<void> pickDownloadDirectory() async {
     final picker = ref.read(filePickerProvider);
-    if (picker is! LinuxPortalFilePicker) return;
-    final path = await picker.pickDirectory();
+    final String? path;
+    if (picker is LinuxPortalFilePicker) {
+      path = await picker.pickDirectory();
+    } else if (picker is WindowsFilePicker) {
+      path = await picker.pickDirectory();
+    } else {
+      return;
+    }
     if (path != null) await setDownloadDirectory(path);
   }
 
   Future<void> setCloseToTray(bool enabled) async {
-    final store = ref.read(linuxSettingsStoreProvider);
-    if (store == null) return;
-    final settings = await store.update(
-      (c) => c.copyWith(closeToTray: enabled),
-    );
-    state = LinuxDesktopUiState(
-      settings: settings,
-      autostartEnabled: state.autostartEnabled,
-      loaded: true,
-    );
-    await ref.read(linuxIntegrationProvider)?.applyCloseToTrayPolicy();
+    final linuxStore = ref.read(linuxSettingsStoreProvider);
+    final windowsStore = ref.read(windowsSettingsStoreProvider);
+    if (linuxStore != null) {
+      await linuxStore.update((c) => c.copyWith(closeToTray: enabled));
+    } else if (windowsStore != null) {
+      await windowsStore.update((c) => c.copyWith(closeToTray: enabled));
+    } else {
+      return;
+    }
+    state = state.copyWith(closeToTray: enabled, loaded: true);
+    await desktopApplyCloseToTrayPolicy(ref);
   }
 
   Future<void> setAutostart(bool enabled) async {
     await ref.read(autostartProvider).setEnabled(enabled);
-    state = LinuxDesktopUiState(
-      settings: state.settings,
+    state = state.copyWith(
       autostartEnabled: await ref.read(autostartProvider).isEnabled(),
       loaded: true,
     );
@@ -585,13 +739,10 @@ final class SessionNotifier extends AsyncNotifier<SessionState> {
       ref
           .read(inboxPendingCountProvider.notifier)
           .set(result.inboxPendingCount);
-      // T09：托盘计数 + 待接收数增加时发桌面通知（非 Linux 无操作）。
-      final integration = ref.read(linuxIntegrationProvider);
-      if (integration != null) {
-        unawaited(integration.updatePendingCount(result.inboxPendingCount));
-        if (result.inboxPendingCount > pending) {
-          unawaited(integration.notifyNewFiles(result.inboxPendingCount));
-        }
+      // 托盘计数 + 待接收数增加时发桌面通知（非桌面无操作）。
+      unawaited(desktopUpdatePendingCount(ref, result.inboxPendingCount));
+      if (result.inboxPendingCount > pending) {
+        unawaited(desktopNotifyNewFiles(ref, result.inboxPendingCount));
       }
       // T08：Android 新文件通知（点开进收件箱）；权限被拒时静默。
       final androidNotifier = ref.read(androidNotifierProvider);
@@ -886,10 +1037,7 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
     final ready = items.where((t) => t.status == TransferStatus.ready).length;
     scheduleMicrotask(() {
       ref.read(inboxPendingCountProvider.notifier).set(ready);
-      final integration = ref.read(linuxIntegrationProvider);
-      if (integration != null) {
-        unawaited(integration.updatePendingCount(ready));
-      }
+      unawaited(desktopUpdatePendingCount(ref, ready));
     });
   }
 
@@ -943,14 +1091,12 @@ final class InboxNotifier extends _ListNotifier<Transfer> {
       // 不把已 ack 的下载报成失败）。
       final outcome = await _publishAndroidDownloads(ref, rawOutcome);
       progressNotifier.remove(transfer.id);
-      final integration = ref.read(linuxIntegrationProvider);
-      if (integration != null) {
-        unawaited(
-          integration.notifyDownloadCompleted(
-            '已保存 ${outcome.savedFileNames.join('、')} 到 ${outcome.directoryPath}',
-          ),
-        );
-      }
+      unawaited(
+        desktopNotifyDownloadCompleted(
+          ref,
+          '已保存 ${outcome.savedFileNames.join('、')} 到 ${outcome.directoryPath}',
+        ),
+      );
       final androidNotifier = ref.read(androidNotifierProvider);
       if (androidNotifier != null) {
         unawaited(
@@ -1342,10 +1488,7 @@ final class SendNotifier extends Notifier<SendState> {
           state = state.copyWith(done: false, clearSuccess: true);
         }
       });
-      final integration = ref.read(linuxIntegrationProvider);
-      if (integration != null) {
-        unawaited(integration.notifySendCompleted());
-      }
+      unawaited(desktopNotifySendCompleted(ref));
       final androidNotifier = ref.read(androidNotifierProvider);
       if (androidNotifier != null) {
         unawaited(

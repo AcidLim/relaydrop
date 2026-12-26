@@ -48,7 +48,7 @@ func DefaultLimits() Limits {
 // Config 是 HTTP 层的配置。
 type Config struct {
 	ServerName    string // 默认 "RelayDrop"
-	ServerVersion string // 默认 "0.1.0"
+	ServerVersion string // 默认 "1.0.0"
 	Limits        Limits // 零值取 DefaultLimits
 	// TrustProxy 为 true 时从 X-Forwarded-For 取客户端 IP（限流用）。
 	// 只在确实位于可信反代（Caddy 等）之后时开启：反代必须覆盖或
@@ -83,7 +83,7 @@ func (d Deps) config() Config {
 		cfg.ServerName = "RelayDrop"
 	}
 	if cfg.ServerVersion == "" {
-		cfg.ServerVersion = "0.1.0"
+		cfg.ServerVersion = "1.0.0"
 	}
 	if cfg.Limits == (Limits{}) {
 		cfg.Limits = DefaultLimits()

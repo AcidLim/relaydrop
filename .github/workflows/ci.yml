@@ -3,6 +3,15 @@ name: CI
 on:
   # 手动触发：Actions 页点 Run workflow 才跑，平时 push/PR 不自动跑。
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "构建类型：release=正式版，test=测试版（产物名和 Android 版本名带 -test，只出 Artifacts 不发 Release）"
+        required: true
+        default: release
+        type: choice
+        options:
+          - release
+          - test
   # 打 v 开头的 tag（如 v1.0.0）时自动构建并发 Release。
   push:
     tags: ["v*"]
@@ -14,6 +23,9 @@ env:
   # 与本地开发/真机验证所用版本一致（client/pubspec.yaml 要求
   # Flutter >= 3.47）。升级 Flutter 时同步改这里并重跑 CI。
   FLUTTER_VERSION: "3.50.4"
+  # 测试构建时产物名加 -test 后缀，与正式版区分；tag 触发时 inputs
+  # 为空，后缀为空，产物名与原来一致，Release job 不受影响。
+  ARTIFACT_SUFFIX: ${{ inputs.build_type == 'test' && '-test' || '' }}
 
 jobs:
   go:
@@ -88,18 +100,18 @@ jobs:
           flutter pub get
           flutter build linux --release
       - name: 打包 bundle
-        run: tar -czf relaydrop-linux-x64.tar.gz -C client/build/linux/x64/release bundle
+        run: tar -czf relaydrop-linux-x64${ARTIFACT_SUFFIX}.tar.gz -C client/build/linux/x64/release bundle
       - name: 构建来源证明
         # 私有仓库的 attestation 可能受 GitHub 计划限制；
         # 失败不阻断产物交付，但会在日志中如实显示。
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: relaydrop-linux-x64.tar.gz
+          subject-path: relaydrop-linux-x64${{ env.ARTIFACT_SUFFIX }}.tar.gz
       - uses: actions/upload-artifact@v4
         with:
-          name: relaydrop-linux-x64
-          path: relaydrop-linux-x64.tar.gz
+          name: relaydrop-linux-x64${{ env.ARTIFACT_SUFFIX }}
+          path: relaydrop-linux-x64${{ env.ARTIFACT_SUFFIX }}.tar.gz
           if-no-files-found: error
 
   build-windows:
@@ -124,16 +136,16 @@ jobs:
           flutter build windows --release
       - name: 打包 Release 目录
         shell: pwsh
-        run: Compress-Archive -Path client/build/windows/x64/runner/Release/* -DestinationPath relaydrop-windows-x64.zip
+        run: Compress-Archive -Path client/build/windows/x64/runner/Release/* -DestinationPath "relaydrop-windows-x64$env:ARTIFACT_SUFFIX.zip"
       - name: 构建来源证明
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: relaydrop-windows-x64.zip
+          subject-path: relaydrop-windows-x64${{ env.ARTIFACT_SUFFIX }}.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: relaydrop-windows-x64
-          path: relaydrop-windows-x64.zip
+          name: relaydrop-windows-x64${{ env.ARTIFACT_SUFFIX }}
+          path: relaydrop-windows-x64${{ env.ARTIFACT_SUFFIX }}.zip
           if-no-files-found: error
 
   build-android:
@@ -182,20 +194,30 @@ jobs:
           echo "已还原正式签名密钥"
       - name: 构建 Android release APK
         working-directory: client
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           flutter pub get
-          flutter build apk --release
+          # versionName 取 pubspec 的版本号（如 1.0.0），测试构建加 -test 后缀；
+          # versionCode 用 1000+run_number 自动递增，保证每次 CI 包都能覆盖
+          # 安装上一版，也大于本地手动打包的 versionCode=1。
+          VERSION=$(grep '^version:' pubspec.yaml | sed -E 's/^version:[[:space:]]*//' | cut -d+ -f1 | tr -d '[:space:]')
+          if [ "$BUILD_TYPE" = "test" ]; then VERSION="${VERSION}-test"; fi
+          BUILD_NUMBER=$((1000 + RUN_NUMBER))
+          echo "versionName=$VERSION versionCode=$BUILD_NUMBER"
+          flutter build apk --release --build-name="$VERSION" --build-number="$BUILD_NUMBER"
       - name: 整理产物
-        run: cp client/build/app/outputs/flutter-apk/app-release.apk relaydrop-android.apk
+        run: cp client/build/app/outputs/flutter-apk/app-release.apk relaydrop-android${ARTIFACT_SUFFIX}.apk
       - name: 构建来源证明
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: relaydrop-android.apk
+          subject-path: relaydrop-android${{ env.ARTIFACT_SUFFIX }}.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: relaydrop-android
-          path: relaydrop-android.apk
+          name: relaydrop-android${{ env.ARTIFACT_SUFFIX }}
+          path: relaydrop-android${{ env.ARTIFACT_SUFFIX }}.apk
           if-no-files-found: error
 
   build-server:
@@ -222,16 +244,16 @@ jobs:
           go build -trimpath -ldflags="-s -w" -o ../relaydrop-server-linux-amd64/relaydrop-server ./cmd/relaydrop-server
           go build -trimpath -ldflags="-s -w" -o ../relaydrop-server-linux-amd64/relaydrop-cli ./cmd/relaydrop-cli
       - name: 打包服务端产物
-        run: tar -czf relaydrop-server-linux-amd64.tar.gz relaydrop-server-linux-amd64
+        run: tar -czf relaydrop-server-linux-amd64${ARTIFACT_SUFFIX}.tar.gz relaydrop-server-linux-amd64
       - name: 构建来源证明
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: relaydrop-server-linux-amd64.tar.gz
+          subject-path: relaydrop-server-linux-amd64${{ env.ARTIFACT_SUFFIX }}.tar.gz
       - uses: actions/upload-artifact@v4
         with:
-          name: relaydrop-server-linux-amd64
-          path: relaydrop-server-linux-amd64.tar.gz
+          name: relaydrop-server-linux-amd64${{ env.ARTIFACT_SUFFIX }}
+          path: relaydrop-server-linux-amd64${{ env.ARTIFACT_SUFFIX }}.tar.gz
           if-no-files-found: error
 
   release:

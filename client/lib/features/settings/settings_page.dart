@@ -305,9 +305,15 @@ class SettingsPage extends ConsumerWidget {
             ),
           ],
           selected: {themeMode},
-          onSelectionChanged: (selected) {
-            ref.read(themeModeProvider.notifier).set(selected.first);
-          },
+          onSelectionChanged: !ref.watch(appearanceProvider).loaded
+              ? null
+              : (selected) {
+                  unawaited(
+                    ref
+                        .read(appearanceProvider.notifier)
+                        .setThemeMode(selected.first),
+                  );
+                },
         ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
@@ -315,8 +321,13 @@ class SettingsPage extends ConsumerWidget {
           title: const Text('跟随系统主题色'),
           subtitle: const Text('用系统强调色生成配色；关掉则用 RelayDrop 品牌色'),
           value: followSystemColor,
-          onChanged: (value) =>
-              ref.read(followSystemColorProvider.notifier).set(value),
+          onChanged: !ref.watch(appearanceProvider).loaded
+              ? null
+              : (value) => unawaited(
+                  ref
+                      .read(appearanceProvider.notifier)
+                      .setFollowSystemColor(value),
+                ),
         ),
         const SizedBox(height: RdSpacing.lg),
         Text('关于', style: theme.textTheme.titleMedium),

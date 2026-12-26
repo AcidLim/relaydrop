@@ -20,24 +20,65 @@ struct _MyApplication {
   FlView* view;
   FlMethodChannel* channel;
   gboolean close_to_tray;
+  gboolean start_hidden;
+  gboolean window_shown_once;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
+  if (self->start_hidden && !self->window_shown_once) {
+    // 静默启动（开机自启带 --hidden）：首帧不弹窗口，只进托盘。
+    // 托盘不可用时 Dart 集成层会调 presentWindow 降级显示。
+    g_message("RelayDrop: first-frame, start_hidden=true, keep hidden");
+    return;
+  }
+  self->window_shown_once = TRUE;
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+}
+
+// 强制 FlView 重绘。Wayland 下 gtk_widget_hide 后窗口表面
+// （xdg_toplevel + Flutter 的 subsurface）被销毁，重新 show
+// 时引擎可能以为内容没变、不再提交新帧，表现为窗口打开
+// 一直黑屏（Umbriel/Noctalia 真机复现）。show 后显式
+// queue_resize/queue_draw 并通知 Dart 强制刷一帧，双管齐下。
+static gboolean redraw_view_cb(gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->view != nullptr) {
+    GtkWidget* view_widget = GTK_WIDGET(self->view);
+    g_message("RelayDrop: redraw kick, view mapped=%s allocated=%dx%d",
+              gtk_widget_get_mapped(view_widget) ? "true" : "false",
+              gtk_widget_get_allocated_width(view_widget),
+              gtk_widget_get_allocated_height(view_widget));
+    gtk_widget_queue_resize(view_widget);
+    gtk_widget_queue_draw(view_widget);
+  }
+  if (self->channel != nullptr) {
+    fl_method_channel_invoke_method(self->channel, "onWindowShown", nullptr,
+                                    nullptr, nullptr, nullptr);
+  }
+  return G_SOURCE_REMOVE;
 }
 
 static void present_window(MyApplication* self) {
   if (self->window == nullptr) {
     return;
   }
-  gtk_widget_show(GTK_WIDGET(self->window));
+  GtkWidget* window_widget = GTK_WIDGET(self->window);
+  g_message("RelayDrop: presentWindow, mapped=%s visible=%s",
+            gtk_widget_get_mapped(window_widget) ? "true" : "false",
+            gtk_widget_get_visible(window_widget) ? "true" : "false");
+  self->window_shown_once = TRUE;
+  gtk_widget_show(window_widget);
   gtk_window_present(self->window);
   if (self->view != nullptr) {
     gtk_widget_grab_focus(GTK_WIDGET(self->view));
   }
+  // 立即踢一脚，表面映射完成后再补一脚（Wayland configure
+  // 是异步的，太早的 queue_draw 可能落在旧表面上）。
+  redraw_view_cb(self);
+  g_timeout_add(120, redraw_view_cb, self);
 }
 
 // Dart -> runner 方法调用。
@@ -97,6 +138,7 @@ static gboolean delete_event_cb(GtkWidget* widget,
     return FALSE;  // 默认行为：销毁窗口、退出应用。
   }
   gtk_widget_hide(widget);
+  g_message("RelayDrop: hidden to tray");
   if (self->channel != nullptr) {
     fl_method_channel_invoke_method(self->channel, "onCloseIntercepted",
                                     nullptr, nullptr, nullptr, nullptr);
@@ -214,6 +256,14 @@ static gboolean my_application_local_command_line(GApplication* application,
   MyApplication* self = MY_APPLICATION(application);
   // Strip out the first argument as it is the binary name.
   self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
+  for (gchar** arg = self->dart_entrypoint_arguments; arg != nullptr && *arg != nullptr; arg++) {
+    if (strcmp(*arg, "--hidden") == 0 || strcmp(*arg, "--silent") == 0) {
+      self->start_hidden = TRUE;
+    }
+  }
+  if (self->start_hidden) {
+    g_message("RelayDrop: start_hidden=true (--hidden)");
+  }
 
   g_autoptr(GError) error = nullptr;
   if (!g_application_register(application, nullptr, &error)) {
@@ -260,6 +310,8 @@ static void my_application_init(MyApplication* self) {
   self->view = nullptr;
   self->channel = nullptr;
   self->close_to_tray = FALSE;
+  self->start_hidden = FALSE;
+  self->window_shown_once = FALSE;
 }
 
 MyApplication* my_application_new() {

@@ -22,6 +22,12 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
 
+  bool start_hidden = false;
+  for (const auto& arg : command_line_arguments) {
+    if (arg == "--hidden" || arg == "--silent") {
+      start_hidden = true;
+    }
+  }
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
@@ -29,6 +35,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Window::Size size(1280, 720);
   if (!window.Create(L"RelayDrop", origin, size)) {
     return EXIT_FAILURE;
+  }
+  // 静默启动（开机自启带 --hidden）：只进托盘不弹窗口。
+  // 托盘注册失败时 Dart 集成层会 presentWindow 降级显示。
+  if (start_hidden) {
+    ::ShowWindow(window.GetHandle(), SW_HIDE);
   }
   window.SetQuitOnClose(true);
 

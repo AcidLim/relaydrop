@@ -19,11 +19,15 @@ final class LinuxAutostart implements Autostart {
     Directory? configHome,
     String? executablePath,
     this.iconName = 'send-to',
+    LinuxSettingsStore? settings,
   })  : _configHome = configHome ?? xdgConfigHome(),
-        _executablePath = executablePath ?? Platform.resolvedExecutable;
+        _executablePath = executablePath ?? Platform.resolvedExecutable,
+        _settings = settings ??
+            LinuxSettingsStore(configHome: configHome ?? xdgConfigHome());
 
   final Directory? _configHome;
   final String _executablePath;
+  final LinuxSettingsStore _settings;
 
   /// 图标主题名。仓库暂无正式图标资产，先用系统主题的
   /// send-to；图标落地后改为 relaydrop（见 deploy/linux/）。
@@ -66,9 +70,11 @@ final class LinuxAutostart implements Autostart {
       return;
     }
     await file.parent.create(recursive: true);
+    final silent = (await _settings.load()).silentStart;
     await file.writeAsString(desktopEntryContent(
       executablePath: _executablePath,
       iconName: iconName,
+      silentStart: silent,
     ));
   }
 
@@ -76,13 +82,18 @@ final class LinuxAutostart implements Autostart {
   static String desktopEntryContent({
     required String executablePath,
     String iconName = 'send-to',
+    bool silentStart = true,
   }) {
+    // 静默启动：Exec 带 --hidden，登录后只进托盘不弹窗口。
+    final exec = silentStart
+        ? '${quoteExecArgument(executablePath)} --hidden'
+        : quoteExecArgument(executablePath);
     return '''
 [Desktop Entry]
 Type=Application
 Name=RelayDrop
 Comment=自托管多端文件传输
-Exec=${quoteExecArgument(executablePath)}
+Exec=$exec
 Icon=$iconName
 Terminal=false
 Categories=Network;FileTransfer;

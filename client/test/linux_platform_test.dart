@@ -23,6 +23,7 @@ void main() {
       final store = LinuxSettingsStore(configHome: tempDir);
       final initial = await store.load();
       expect(initial.closeToTray, isTrue);
+      expect(initial.silentStart, isTrue);
       expect(initial.downloadDirectoryPath, isNull);
 
       await store.update(
@@ -62,11 +63,26 @@ void main() {
       expect(await autostart.isEnabled(), isTrue);
       final content = await File('${tempDir.path}/autostart/relaydrop.desktop')
           .readAsString();
-      expect(content, contains('Exec=/usr/bin/relaydrop'));
+      expect(content, contains('Exec=/usr/bin/relaydrop --hidden'));
       expect(content, contains('Type=Application'));
 
       await autostart.setEnabled(false);
       expect(await autostart.isEnabled(), isFalse);
+    });
+
+    test('静默启动关时 Exec 不带 --hidden', () async {
+      final store = LinuxSettingsStore(configHome: tempDir);
+      await store.update((c) => c.copyWith(silentStart: false));
+      final autostart = LinuxAutostart(
+        configHome: tempDir,
+        executablePath: '/usr/bin/relaydrop',
+        settings: store,
+      );
+      await autostart.setEnabled(true);
+      final content = await File('${tempDir.path}/autostart/relaydrop.desktop')
+          .readAsString();
+      expect(content, contains('Exec=/usr/bin/relaydrop\n'));
+      expect(content, isNot(contains('--hidden')));
     });
 
     test('Hidden=true 视为已禁用；Exec 路径带空格时引用', () async {

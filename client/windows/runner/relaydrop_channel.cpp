@@ -179,7 +179,7 @@ bool AutostartIsEnabled() {
   return status == ERROR_SUCCESS && size > 0;
 }
 
-bool AutostartSetEnabled(bool enabled) {
+bool AutostartSetEnabled(bool enabled, bool silent = true) {
   HKEY key = nullptr;
   if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) !=
       ERROR_SUCCESS) {
@@ -191,6 +191,9 @@ bool AutostartSetEnabled(bool enabled) {
     DWORD length = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
     if (length > 0 && length < MAX_PATH) {
       std::wstring command = L"\"" + std::wstring(exe_path) + L"\"";
+      if (silent) {
+        command += L" --hidden";
+      }
       ok = RegSetValueExW(
                key, kAutostartValueName, 0, REG_SZ,
                reinterpret_cast<const BYTE*>(command.c_str()),
@@ -508,10 +511,18 @@ void RelayDropChannel::HandleMethodCall(
   }
   if (method == "autostartSetEnabled") {
     bool enabled = false;
+    bool silent = true;
     if (arguments) {
-      if (const auto* flag = std::get_if<bool>(arguments)) enabled = *flag;
+      if (const auto* flag = std::get_if<bool>(arguments)) {
+        enabled = *flag;
+      } else if (const auto* map =
+                     std::get_if<flutter::EncodableMap>(arguments)) {
+        enabled = BoolArg(arguments, "enabled", false);
+        silent = BoolArg(arguments, "silent", true);
+        (void)map;
+      }
     }
-    success_bool(AutostartSetEnabled(enabled));
+    success_bool(AutostartSetEnabled(enabled, silent));
     return;
   }
 

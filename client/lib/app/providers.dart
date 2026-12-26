@@ -31,6 +31,7 @@ import '../platform/linux/linux_platform.dart';
 import '../platform/windows/windows_platform.dart';
 import '../platform/local_files.dart';
 import '../platform/transfer_runner.dart';
+import 'startup_args.dart';
 import 'system_accent.dart';
 
 /// 全局导航键：通用文件选择器靠它拿到 context 弹路径填写框。
@@ -201,8 +202,15 @@ final desktopNotifierProvider = Provider<platform_api.Notifier>((ref) {
 });
 
 final autostartProvider = Provider<Autostart>((ref) {
-  if (_isLinux) return LinuxAutostart();
-  if (_isWindows) return WindowsAutostart(ref.watch(windowsChannelProvider));
+  if (_isLinux) {
+    return LinuxAutostart(settings: ref.watch(linuxSettingsStoreProvider));
+  }
+  if (_isWindows) {
+    return WindowsAutostart(
+      ref.watch(windowsChannelProvider),
+      settings: ref.watch(windowsSettingsStoreProvider),
+    );
+  }
   return const UnsupportedAutostart();
 });
 
@@ -219,6 +227,7 @@ final linuxIntegrationProvider = Provider<LinuxDesktopIntegration?>((ref) {
     onOpenInbox: () => ref.read(navIndexProvider.notifier).select(2),
     onOpenSent: () => ref.read(navIndexProvider.notifier).select(3),
     onFilesDropped: (paths) => unawaited(_handleDroppedFiles(ref, paths)),
+    startHidden: StartupArgs.startHidden,
   );
   ref.onDispose(() => unawaited(integration.dispose()));
   unawaited(integration.start());
@@ -237,6 +246,7 @@ final windowsIntegrationProvider = Provider<WindowsDesktopIntegration?>((ref) {
     onOpenInbox: () => ref.read(navIndexProvider.notifier).select(2),
     onOpenSent: () => ref.read(navIndexProvider.notifier).select(3),
     onFilesDropped: (paths) => unawaited(_handleDroppedFiles(ref, paths)),
+    startHidden: StartupArgs.startHidden,
   );
   ref.onDispose(() => unawaited(integration.dispose()));
   unawaited(integration.start());
@@ -425,12 +435,14 @@ final class DesktopUiState {
   const DesktopUiState({
     this.downloadDirectoryPath,
     this.closeToTray = true,
+    this.silentStart = true,
     this.autostartEnabled = false,
     this.loaded = false,
   });
 
   final String? downloadDirectoryPath;
   final bool closeToTray;
+  final bool silentStart;
   final bool autostartEnabled;
   final bool loaded;
 
@@ -438,6 +450,7 @@ final class DesktopUiState {
     String? downloadDirectoryPath,
     bool clearDownloadDirectory = false,
     bool? closeToTray,
+    bool? silentStart,
     bool? autostartEnabled,
     bool? loaded,
   }) {
@@ -446,6 +459,7 @@ final class DesktopUiState {
           ? null
           : (downloadDirectoryPath ?? this.downloadDirectoryPath),
       closeToTray: closeToTray ?? this.closeToTray,
+      silentStart: silentStart ?? this.silentStart,
       autostartEnabled: autostartEnabled ?? this.autostartEnabled,
       loaded: loaded ?? this.loaded,
     );
@@ -473,9 +487,13 @@ final class DesktopUiNotifier extends Notifier<DesktopUiState> {
     final closeToTray = linuxStore != null
         ? (await linuxStore.load()).closeToTray
         : (await windowsStore!.load()).closeToTray;
+    final silentStart = linuxStore != null
+        ? (await linuxStore.load()).silentStart
+        : (await windowsStore!.load()).silentStart;
     state = DesktopUiState(
       downloadDirectoryPath: downloadDirectoryPath,
       closeToTray: closeToTray,
+      silentStart: silentStart,
       autostartEnabled: await ref.read(autostartProvider).isEnabled(),
       loaded: true,
     );
@@ -532,6 +550,25 @@ final class DesktopUiNotifier extends Notifier<DesktopUiState> {
     }
     state = state.copyWith(closeToTray: enabled, loaded: true);
     await desktopApplyCloseToTrayPolicy(ref);
+  }
+
+  /// 静默启动开关：保存设置；自启已开启时重写自启项，
+  /// 让 --hidden 参数立即生效/移除。
+  Future<void> setSilentStart(bool enabled) async {
+    final linuxStore = ref.read(linuxSettingsStoreProvider);
+    final windowsStore = ref.read(windowsSettingsStoreProvider);
+    if (linuxStore != null) {
+      await linuxStore.update((c) => c.copyWith(silentStart: enabled));
+    } else if (windowsStore != null) {
+      await windowsStore.update((c) => c.copyWith(silentStart: enabled));
+    } else {
+      return;
+    }
+    state = state.copyWith(silentStart: enabled, loaded: true);
+    final autostart = ref.read(autostartProvider);
+    if (await autostart.isEnabled()) {
+      await autostart.setEnabled(true);
+    }
   }
 
   Future<void> setAutostart(bool enabled) async {

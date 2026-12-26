@@ -36,6 +36,7 @@ final class LinuxDesktopIntegration {
     required void Function() onOpenInbox,
     required void Function() onOpenSent,
     required void Function(List<String> paths) onFilesDropped,
+    this.startHidden = false,
   })  : _tray = tray,
         _notifier = notifier,
         _window = window,
@@ -53,6 +54,10 @@ final class LinuxDesktopIntegration {
   final void Function() _onOpenInbox;
   final void Function() _onOpenSent;
   final void Function(List<String> paths) _onFilesDropped;
+
+  /// 静默启动（--hidden）：窗口初始隐藏、只进托盘；
+  /// 托盘注册失败时降级为正常显示。
+  final bool startHidden;
 
   final List<StreamSubscription<Object?>> _subscriptions = [];
   Timer? _policyRetryTimer;
@@ -137,6 +142,11 @@ final class LinuxDesktopIntegration {
     await _tray.show(tooltip: _tooltip, menu: _menu);
     _trayReady = Future.value(_tray.isSupported);
     await applyCloseToTrayPolicy();
+    if (startHidden && !_tray.isRegistered) {
+      // 静默启动但托盘不可用：降级正常显示，别藏丢窗口。
+      debugPrint('RelayDrop: startHidden but no tray, showing window');
+      await _window.presentWindow();
+    }
   }
 
   /// 按设置 + 托盘注册状态应用关窗策略：设置开且托盘图标

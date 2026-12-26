@@ -90,7 +90,7 @@ void main() {
       expect(await autostart.isEnabled(), isTrue);
       await autostart.setEnabled(false);
       expect(calls.last.method, 'autostartSetEnabled');
-      expect(calls.last.arguments, isFalse);
+      expect(calls.last.arguments, {'enabled': false, 'silent': true});
     });
   });
 

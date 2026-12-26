@@ -471,11 +471,17 @@ final desktopUiProvider = NotifierProvider<DesktopUiNotifier, DesktopUiState>(
 );
 
 final class DesktopUiNotifier extends Notifier<DesktopUiState> {
+  Future<void>? _loading;
+
   @override
   DesktopUiState build() {
-    if (_isDesktop) scheduleMicrotask(() => unawaited(_load()));
+    if (_isDesktop) scheduleMicrotask(() => unawaited(_ensureLoaded()));
     return const DesktopUiState();
   }
+
+  /// 首次加载只跑一次；开关切换前先等它完成，避免加载
+  /// 读到的旧状态在用户切换后把新状态覆盖回去。
+  Future<void> _ensureLoaded() => _loading ??= _load();
 
   Future<void> _load() async {
     final linuxStore = ref.read(linuxSettingsStoreProvider);
@@ -500,6 +506,7 @@ final class DesktopUiNotifier extends Notifier<DesktopUiState> {
   }
 
   Future<void> setDownloadDirectory(String? path) async {
+    await _ensureLoaded();
     final linuxStore = ref.read(linuxSettingsStoreProvider);
     final windowsStore = ref.read(windowsSettingsStoreProvider);
     if (linuxStore != null) {
@@ -539,6 +546,7 @@ final class DesktopUiNotifier extends Notifier<DesktopUiState> {
   }
 
   Future<void> setCloseToTray(bool enabled) async {
+    await _ensureLoaded();
     final linuxStore = ref.read(linuxSettingsStoreProvider);
     final windowsStore = ref.read(windowsSettingsStoreProvider);
     if (linuxStore != null) {
@@ -555,6 +563,7 @@ final class DesktopUiNotifier extends Notifier<DesktopUiState> {
   /// 静默启动开关：保存设置；自启已开启时重写自启项，
   /// 让 --hidden 参数立即生效/移除。
   Future<void> setSilentStart(bool enabled) async {
+    await _ensureLoaded();
     final linuxStore = ref.read(linuxSettingsStoreProvider);
     final windowsStore = ref.read(windowsSettingsStoreProvider);
     if (linuxStore != null) {
@@ -572,6 +581,7 @@ final class DesktopUiNotifier extends Notifier<DesktopUiState> {
   }
 
   Future<void> setAutostart(bool enabled) async {
+    await _ensureLoaded();
     await ref.read(autostartProvider).setEnabled(enabled);
     state = state.copyWith(
       autostartEnabled: await ref.read(autostartProvider).isEnabled(),

@@ -27,15 +27,14 @@ void main() {
   setUp(() {
     calls = [];
     handlers = {};
-    messenger.setMockMethodCallHandler(
-      const MethodChannel(channelName),
-      (call) async {
-        calls.add(call);
-        final handler = handlers[call.method];
-        if (handler != null) return handler(call);
-        return true;
-      },
-    );
+    messenger.setMockMethodCallHandler(const MethodChannel(channelName), (
+      call,
+    ) async {
+      calls.add(call);
+      final handler = handlers[call.method];
+      if (handler != null) return handler(call);
+      return true;
+    });
   });
 
   tearDown(() {
@@ -73,12 +72,14 @@ void main() {
       final notifier = WindowsNotifier(makeChannel());
       expect(notifier.isSupported, isTrue);
       expect(await notifier.requestPermission(), isTrue);
-      await notifier.show(const NotificationRequest(
-        id: 'inbox-pending',
-        title: '有新文件待接收',
-        body: '收件箱里有 1 个文件等待接收',
-        payload: 'inbox',
-      ));
+      await notifier.show(
+        const NotificationRequest(
+          id: 'inbox-pending',
+          title: '有新文件待接收',
+          body: '收件箱里有 1 个文件等待接收',
+          payload: 'inbox',
+        ),
+      );
       final args = calls.single.arguments as Map;
       expect(args['title'], '有新文件待接收');
       expect(args['payload'], 'inbox');
@@ -108,8 +109,10 @@ void main() {
         return true;
       };
       final fallback = InMemorySecureStorage({'device_token': 'old'});
-      final storage =
-          WindowsSecureStorage(channel: makeChannel(), fallback: fallback);
+      final storage = WindowsSecureStorage(
+        channel: makeChannel(),
+        fallback: fallback,
+      );
 
       await storage.write('device_token', 'secret');
       expect(await storage.read('device_token'), 'secret');
@@ -121,14 +124,16 @@ void main() {
     });
 
     test('凭据管理器报错时降级文件后端', () async {
-      handlers['secureWrite'] =
-          (_) => throw PlatformException(code: 'secure_write_failed');
-      handlers['secureRead'] =
-          (_) => throw PlatformException(code: 'secure_read_failed');
+      handlers['secureWrite'] = (_) =>
+          throw PlatformException(code: 'secure_write_failed');
+      handlers['secureRead'] = (_) =>
+          throw PlatformException(code: 'secure_read_failed');
       handlers['secureDelete'] = (_) => true;
       final fallback = InMemorySecureStorage();
-      final storage =
-          WindowsSecureStorage(channel: makeChannel(), fallback: fallback);
+      final storage = WindowsSecureStorage(
+        channel: makeChannel(),
+        fallback: fallback,
+      );
 
       await storage.write('device_token', 'secret');
       expect(fallback.values['device_token'], 'secret');
@@ -158,8 +163,8 @@ void main() {
     });
 
     test('对话框不可用时降级 fallback', () async {
-      handlers['pickFiles'] =
-          (_) => throw PlatformException(code: 'pick_failed');
+      handlers['pickFiles'] = (_) =>
+          throw PlatformException(code: 'pick_failed');
       final picker = WindowsFilePicker(
         channel: makeChannel(),
         fallback: _EmptyPicker(),
@@ -173,12 +178,28 @@ void main() {
       final tempDir = await Directory.systemTemp.createTemp('rd_win_settings');
       addTearDown(() => tempDir.delete(recursive: true));
       final store = WindowsSettingsStore(appDataHome: tempDir);
-      await store.update((c) => c.copyWith(
-            downloadDirectoryPath: r'D:\Downloads\RelayDrop',
-            closeToTray: false,
-          ));
+      await store.update(
+        (c) => c.copyWith(
+          downloadDirectoryPath: r'D:\Downloads\RelayDrop',
+          closeToTray: false,
+        ),
+      );
       final reloaded = await WindowsSettingsStore(appDataHome: tempDir).load();
       expect(reloaded.downloadDirectoryPath, r'D:\Downloads\RelayDrop');
+      expect(reloaded.closeToTray, isFalse);
+    });
+
+    test('多实例交替更新不互相覆盖开关状态', () async {
+      final tempDir = await Directory.systemTemp.createTemp('rd_win_settings2');
+      addTearDown(() => tempDir.delete(recursive: true));
+      final a = WindowsSettingsStore(appDataHome: tempDir);
+      final b = WindowsSettingsStore(appDataHome: tempDir);
+      await a.load();
+      await b.load();
+      await a.update((c) => c.copyWith(silentStart: false));
+      await b.update((c) => c.copyWith(closeToTray: false));
+      final reloaded = await WindowsSettingsStore(appDataHome: tempDir).load();
+      expect(reloaded.silentStart, isFalse);
       expect(reloaded.closeToTray, isFalse);
     });
 

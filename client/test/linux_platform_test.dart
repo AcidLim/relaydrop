@@ -37,6 +37,20 @@ void main() {
       expect(reloaded.closeToTray, isFalse);
     });
 
+    test('多实例交替更新不互相覆盖开关状态', () async {
+      final a = LinuxSettingsStore(configHome: tempDir);
+      final b = LinuxSettingsStore(configHome: tempDir);
+      await a.load();
+      await b.load();
+      await a.update((c) => c.copyWith(silentStart: false));
+      // b 的缓存还是旧值，更新时须以磁盘为准，不能把
+      // silentStart 覆盖回 true。
+      await b.update((c) => c.copyWith(closeToTray: false));
+      final reloaded = await LinuxSettingsStore(configHome: tempDir).load();
+      expect(reloaded.silentStart, isFalse);
+      expect(reloaded.closeToTray, isFalse);
+    });
+
     test('设置文件损坏时按默认处理不崩溃', () async {
       final file = File('${tempDir.path}/relaydrop/settings.json');
       await file.parent.create(recursive: true);
@@ -98,8 +112,10 @@ void main() {
         LinuxAutostart.quoteExecArgument('/opt/my apps/relaydrop'),
         '"/opt/my apps/relaydrop"',
       );
-      expect(LinuxAutostart.quoteExecArgument('/usr/bin/relaydrop'),
-          '/usr/bin/relaydrop');
+      expect(
+        LinuxAutostart.quoteExecArgument('/usr/bin/relaydrop'),
+        '/usr/bin/relaydrop',
+      );
     });
   });
 
@@ -178,7 +194,9 @@ void main() {
       '/home/lin/a b.txt',
     );
     expect(
-        LinuxPortalFilePicker.fileUriToPath('https://example.com/x'), isNull);
+      LinuxPortalFilePicker.fileUriToPath('https://example.com/x'),
+      isNull,
+    );
   });
 
   group('假 D-Bus 总线', () {
@@ -194,8 +212,9 @@ void main() {
 
     setUp(() async {
       server = DBusServer();
-      address = await server
-          .listenAddress(DBusAddress.unix(dir: Directory.systemTemp));
+      address = await server.listenAddress(
+        DBusAddress.unix(dir: Directory.systemTemp),
+      );
     });
 
     tearDown(() async {
@@ -247,8 +266,9 @@ void main() {
         name: service,
         path: DBusObjectPath('/StatusNotifierItem'),
       );
-      final properties =
-          await item.getAllProperties('org.kde.StatusNotifierItem');
+      final properties = await item.getAllProperties(
+        'org.kde.StatusNotifierItem',
+      );
       expect(properties['Id']!.asString(), 'relaydrop');
       expect(properties['Title']!.asString(), contains('2 个文件'));
       expect(properties['Menu']!.asObjectPath().value, '/MenuBar');
@@ -279,8 +299,10 @@ void main() {
         DBusVariant(const DBusString('')),
         const DBusUint32(0),
       ]);
-      await item.callMethod('org.kde.StatusNotifierItem', 'Activate',
-          [const DBusInt32(0), const DBusInt32(0)]);
+      await item.callMethod('org.kde.StatusNotifierItem', 'Activate', [
+        const DBusInt32(0),
+        const DBusInt32(0),
+      ]);
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(menuClicks, ['inbox']);
       expect(iconClicks, hasLength(1));
@@ -299,20 +321,25 @@ void main() {
       final taps = <String>[];
       notifier.onTap.listen(taps.add);
 
-      await notifier.show(const NotificationRequest(
-        id: 'inbox-pending',
-        title: '有新文件待接收',
-        body: '收件箱里有 1 个文件等待接收',
-        payload: 'inbox',
-      ));
+      await notifier.show(
+        const NotificationRequest(
+          id: 'inbox-pending',
+          title: '有新文件待接收',
+          body: '收件箱里有 1 个文件等待接收',
+          payload: 'inbox',
+        ),
+      );
       expect(notifications.lastNotify, isNotNull);
       final args = notifications.lastNotify!;
       expect(args[0].asString(), 'RelayDrop');
       expect(args[3].asString(), '有新文件待接收');
       expect(args[5].asStringArray(), contains('default'));
 
-      await notifications.emitSignal('org.freedesktop.Notifications',
-          'ActionInvoked', [const DBusUint32(42), const DBusString('default')]);
+      await notifications.emitSignal(
+        'org.freedesktop.Notifications',
+        'ActionInvoked',
+        [const DBusUint32(42), const DBusString('default')],
+      );
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(taps, ['inbox']);
       await notifier.dispose();
@@ -400,11 +427,11 @@ void main() {
       const channel = MethodChannel('relaydrop/linux');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (call) async {
-        if (call.method == 'setCloseToTray') {
-          closeToTrayCalls.add(call.arguments as bool);
-        }
-        return null;
-      });
+            if (call.method == 'setCloseToTray') {
+              closeToTrayCalls.add(call.arguments as bool);
+            }
+            return null;
+          });
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(channel, null);
@@ -509,7 +536,7 @@ final class _FakeWatcher extends DBusObject {
 
 final class _FakeNotifications extends DBusObject {
   _FakeNotifications()
-      : super(DBusObjectPath('/org/freedesktop/Notifications'));
+    : super(DBusObjectPath('/org/freedesktop/Notifications'));
 
   List<DBusValue>? lastNotify;
 
@@ -533,7 +560,7 @@ final class _FakeNotifications extends DBusObject {
 
 final class _FakePortal extends DBusObject {
   _FakePortal({required this.busClient, required this.uris})
-      : super(DBusObjectPath('/org/freedesktop/portal/desktop'));
+    : super(DBusObjectPath('/org/freedesktop/portal/desktop'));
 
   final DBusClient busClient;
   final List<String> uris;
@@ -556,9 +583,7 @@ final class _FakePortal extends DBusObject {
         name: 'Response',
         values: [
           const DBusUint32(0),
-          DBusDict.stringVariant({
-            'uris': DBusArray.string(uris),
-          }),
+          DBusDict.stringVariant({'uris': DBusArray.string(uris)}),
         ],
       );
     });

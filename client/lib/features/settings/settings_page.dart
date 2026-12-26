@@ -62,8 +62,8 @@ class SettingsPage extends ConsumerWidget {
                     serverInfo?.websocketEnabled == false
                         ? '服务端不支持，新文件靠定时刷新提示'
                         : session?.realtimeConnected == true
-                            ? '已连接，新文件到达立即提示'
-                            : '未连接，暂时靠定时刷新提示（自动重连中）',
+                        ? '已连接，新文件到达立即提示'
+                        : '未连接，暂时靠定时刷新提示（自动重连中）',
                   ),
                 ),
                 const Divider(height: 1),
@@ -195,8 +195,8 @@ class SettingsPage extends ConsumerWidget {
                       onTap: ignoring
                           ? null
                           : () => unawaited(
-                                integration.requestIgnoreBatteryOptimizations(),
-                              ),
+                              integration.requestIgnoreBatteryOptimizations(),
+                            ),
                     );
                   },
                 ),
@@ -224,9 +224,13 @@ class SettingsPage extends ConsumerWidget {
                   title: const Text('开机自启'),
                   subtitle: const Text('登录系统后自动启动 RelayDrop'),
                   value: ref.watch(desktopUiProvider).autostartEnabled,
-                  onChanged: (enabled) => unawaited(
-                    ref.read(desktopUiProvider.notifier).setAutostart(enabled),
-                  ),
+                  onChanged: !ref.watch(desktopUiProvider).loaded
+                      ? null
+                      : (enabled) => unawaited(
+                          ref
+                              .read(desktopUiProvider.notifier)
+                              .setAutostart(enabled),
+                        ),
                 ),
                 const Divider(height: 1),
                 SwitchListTile(
@@ -234,11 +238,13 @@ class SettingsPage extends ConsumerWidget {
                   title: const Text('静默启动'),
                   subtitle: const Text('开机自启时只进托盘，不弹出窗口'),
                   value: ref.watch(desktopUiProvider).silentStart,
-                  onChanged: (enabled) => unawaited(
-                    ref
-                        .read(desktopUiProvider.notifier)
-                        .setSilentStart(enabled),
-                  ),
+                  onChanged: !ref.watch(desktopUiProvider).loaded
+                      ? null
+                      : (enabled) => unawaited(
+                          ref
+                              .read(desktopUiProvider.notifier)
+                              .setSilentStart(enabled),
+                        ),
                 ),
                 const Divider(height: 1),
                 FutureBuilder<bool>(
@@ -251,17 +257,18 @@ class SettingsPage extends ConsumerWidget {
                       subtitle: Text(
                         snapshot.hasData && !trayAvailable
                             ? '当前系统托盘不可用，'
-                                '已降级为关窗即退出；新文件仍会发通知'
+                                  '已降级为关窗即退出；新文件仍会发通知'
                             : '保持后台运行以便及时收到新文件通知，'
-                                '从托盘菜单可真正退出',
+                                  '从托盘菜单可真正退出',
                       ),
                       value: ref.watch(desktopUiProvider).closeToTray,
-                      onChanged: trayAvailable
+                      onChanged:
+                          trayAvailable && ref.watch(desktopUiProvider).loaded
                           ? (enabled) => unawaited(
-                                ref
-                                    .read(desktopUiProvider.notifier)
-                                    .setCloseToTray(enabled),
-                              )
+                              ref
+                                  .read(desktopUiProvider.notifier)
+                                  .setCloseToTray(enabled),
+                            )
                           : null,
                     );
                   },

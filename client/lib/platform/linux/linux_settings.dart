@@ -56,21 +56,23 @@ final class LinuxDesktopSettings {
   }
 
   Map<String, Object?> toJson() => {
-        if (downloadDirectoryPath != null)
-          'download_directory': downloadDirectoryPath,
-        'close_to_tray': closeToTray,
-        'silent_start': silentStart,
-      };
+    if (downloadDirectoryPath != null)
+      'download_directory': downloadDirectoryPath,
+    'close_to_tray': closeToTray,
+    'silent_start': silentStart,
+  };
 
   static LinuxDesktopSettings fromJson(Object? raw) {
     if (raw is! Map) return const LinuxDesktopSettings();
     final dir = raw['download_directory'];
     return LinuxDesktopSettings(
       downloadDirectoryPath: dir is String && dir.startsWith('/') ? dir : null,
-      closeToTray:
-          raw['close_to_tray'] is bool ? raw['close_to_tray'] as bool : true,
-      silentStart:
-          raw['silent_start'] is bool ? raw['silent_start'] as bool : true,
+      closeToTray: raw['close_to_tray'] is bool
+          ? raw['close_to_tray'] as bool
+          : true,
+      silentStart: raw['silent_start'] is bool
+          ? raw['silent_start'] as bool
+          : true,
     );
   }
 }
@@ -78,7 +80,7 @@ final class LinuxDesktopSettings {
 /// 设置文件读写：原子写（临时文件 + rename），损坏时按默认处理。
 final class LinuxSettingsStore {
   LinuxSettingsStore({Directory? configHome})
-      : _configHome = configHome ?? xdgConfigHome();
+    : _configHome = configHome ?? xdgConfigHome();
 
   final Directory? _configHome;
 
@@ -94,26 +96,34 @@ final class LinuxSettingsStore {
   Future<LinuxDesktopSettings> load() async {
     final cached = _cache;
     if (cached != null) return cached;
+    return _cache = await _readFromDisk();
+  }
+
+  /// 直接读磁盘（不走缓存）：多个 store 实例并存时，
+  /// update 以磁盘最新值为准，避免旧缓存把别的实例
+  /// 刚保存的开关状态覆盖回默认值。
+  Future<LinuxDesktopSettings> _readFromDisk() async {
     var settings = const LinuxDesktopSettings();
     final file = _file;
     if (file != null && await file.exists()) {
       try {
         settings = LinuxDesktopSettings.fromJson(
-            jsonDecode(await file.readAsString()));
+          jsonDecode(await file.readAsString()),
+        );
       } on FormatException {
         settings = const LinuxDesktopSettings();
       } on FileSystemException {
         settings = const LinuxDesktopSettings();
       }
     }
-    return _cache = settings;
+    return settings;
   }
 
   Future<LinuxDesktopSettings> update(
     LinuxDesktopSettings Function(LinuxDesktopSettings current) change,
   ) {
     final result = _queue.then((_) async {
-      final next = change(await load());
+      final next = change(await _readFromDisk());
       _cache = next;
       final file = _file;
       if (file != null) {

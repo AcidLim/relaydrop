@@ -58,22 +58,25 @@ final class WindowsDesktopSettings {
   }
 
   Map<String, Object?> toJson() => {
-        if (downloadDirectoryPath != null)
-          'download_directory': downloadDirectoryPath,
-        'close_to_tray': closeToTray,
-        'silent_start': silentStart,
-      };
+    if (downloadDirectoryPath != null)
+      'download_directory': downloadDirectoryPath,
+    'close_to_tray': closeToTray,
+    'silent_start': silentStart,
+  };
 
   static WindowsDesktopSettings fromJson(Object? raw) {
     if (raw is! Map) return const WindowsDesktopSettings();
     final dir = raw['download_directory'];
     return WindowsDesktopSettings(
-      downloadDirectoryPath:
-          dir is String && isWindowsAbsolutePath(dir) ? dir : null,
-      closeToTray:
-          raw['close_to_tray'] is bool ? raw['close_to_tray'] as bool : true,
-      silentStart:
-          raw['silent_start'] is bool ? raw['silent_start'] as bool : true,
+      downloadDirectoryPath: dir is String && isWindowsAbsolutePath(dir)
+          ? dir
+          : null,
+      closeToTray: raw['close_to_tray'] is bool
+          ? raw['close_to_tray'] as bool
+          : true,
+      silentStart: raw['silent_start'] is bool
+          ? raw['silent_start'] as bool
+          : true,
     );
   }
 }
@@ -83,7 +86,7 @@ final class WindowsDesktopSettings {
 /// （短暂窗口期崩溃会丢设置、回默认值，可接受）。
 final class WindowsSettingsStore {
   WindowsSettingsStore({Directory? appDataHome})
-      : _appDataHome = appDataHome ?? windowsAppDataHome();
+    : _appDataHome = appDataHome ?? windowsAppDataHome();
 
   final Directory? _appDataHome;
 
@@ -99,26 +102,34 @@ final class WindowsSettingsStore {
   Future<WindowsDesktopSettings> load() async {
     final cached = _cache;
     if (cached != null) return cached;
+    return _cache = await _readFromDisk();
+  }
+
+  /// 直接读磁盘（不走缓存）：多个 store 实例并存时，
+  /// update 以磁盘最新值为准，避免旧缓存把别的实例
+  /// 刚保存的开关状态覆盖回默认值。
+  Future<WindowsDesktopSettings> _readFromDisk() async {
     var settings = const WindowsDesktopSettings();
     final file = _file;
     if (file != null && await file.exists()) {
       try {
         settings = WindowsDesktopSettings.fromJson(
-            jsonDecode(await file.readAsString()));
+          jsonDecode(await file.readAsString()),
+        );
       } on FormatException {
         settings = const WindowsDesktopSettings();
       } on FileSystemException {
         settings = const WindowsDesktopSettings();
       }
     }
-    return _cache = settings;
+    return settings;
   }
 
   Future<WindowsDesktopSettings> update(
     WindowsDesktopSettings Function(WindowsDesktopSettings current) change,
   ) {
     final result = _queue.then((_) async {
-      final next = change(await load());
+      final next = change(await _readFromDisk());
       _cache = next;
       final file = _file;
       if (file != null) {

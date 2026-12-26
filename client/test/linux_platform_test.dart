@@ -7,6 +7,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dbus/dbus.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:platform_api/platform_api.dart';
 import 'package:relaydrop_client/platform/linux/linux_platform.dart';
@@ -351,7 +352,96 @@ void main() {
       expect(await picker.pickFiles(), isEmpty);
       expect(fallbackUsed, isTrue);
     });
+
+    test('watcher 晚出现时托盘补注册并通知，watcher 消失时通知注销', () async {
+      final tray = LinuxTray(bus: LinuxDBus(newClient()));
+      final changes = <bool>[];
+      tray.onRegisteredChanged.listen(changes.add);
+
+      // 启动时无 watcher（桌面壳还没起来）：不注册、不报错。
+      await tray.show(tooltip: 'RelayDrop');
+      expect(tray.isSupported, isFalse);
+      expect(tray.isRegistered, isFalse);
+
+      // watcher 之后出现：自动补注册并发出通知。
+      final watcherClient = newClient();
+      await watcherClient.registerObject(_FakeWatcher());
+      await watcherClient.requestName('org.kde.StatusNotifierWatcher');
+      await _waitFor(() => tray.isRegistered);
+      expect(changes, [true]);
+
+      // watcher 消失（桌面壳重启）：通知注销，上层可关掉关窗拦截。
+      await watcherClient.releaseName('org.kde.StatusNotifierWatcher');
+      await _waitFor(() => !tray.isRegistered);
+      expect(changes, [true, false]);
+
+      await tray.dispose();
+    });
+
+    test('集成层：托盘晚注册/消失时重新应用关窗到托盘策略', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final closeToTrayCalls = <bool>[];
+      const channel = MethodChannel('relaydrop/linux');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'setCloseToTray') {
+          closeToTrayCalls.add(call.arguments as bool);
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final tempDir = await Directory.systemTemp.createTemp();
+      addTearDown(() => tempDir.delete(recursive: true));
+      final bus = LinuxDBus(newClient());
+      final integration = LinuxDesktopIntegration(
+        tray: LinuxTray(bus: bus),
+        notifier: LinuxNotifier(bus: bus),
+        window: LinuxWindowController(channel: channel),
+        settings: LinuxSettingsStore(configHome: tempDir),
+        onOpenHome: () {},
+        onOpenInbox: () {},
+        onOpenSent: () {},
+        onFilesDropped: (_) {},
+      );
+
+      // 无托盘启动：关窗不拦截（降级为直接退出）。
+      await integration.start();
+      await _waitFor(() => closeToTrayCalls.isNotEmpty);
+      expect(closeToTrayCalls.last, isFalse);
+
+      // 托盘之后注册成功：策略必须重新应用为拦截关窗，
+      // 否则关窗直接退出、托盘随之消失（真机 bug）。
+      final watcherClient = newClient();
+      await watcherClient.registerObject(_FakeWatcher());
+      await watcherClient.requestName('org.kde.StatusNotifierWatcher');
+      await _waitFor(
+        () => closeToTrayCalls.isNotEmpty && closeToTrayCalls.last,
+      );
+      expect(closeToTrayCalls.last, isTrue);
+
+      // 托盘消失：策略关掉，关窗恢复直接退出，不藏窗口。
+      await watcherClient.releaseName('org.kde.StatusNotifierWatcher');
+      await _waitFor(
+        () => closeToTrayCalls.isNotEmpty && !closeToTrayCalls.last,
+      );
+      expect(closeToTrayCalls.last, isFalse);
+
+      await integration.dispose();
+    });
   });
+}
+
+/// 轮询等待条件成立（D-Bus 信号异步到达），超时抛错让测试失败。
+Future<void> _waitFor(bool Function() condition) async {
+  for (var i = 0; i < 100; i++) {
+    if (condition()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  throw StateError('等待条件超时');
 }
 
 final class _MemoryStorage implements SecureStorage {

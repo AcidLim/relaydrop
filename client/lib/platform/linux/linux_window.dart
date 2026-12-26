@@ -44,14 +44,20 @@ final class LinuxWindowController {
     }
   }
 
-  Future<void> _invoke(String method, [Object? arguments]) async {
-    if (!Platform.isLinux) return;
+  /// 调用 runner 方法；返回是否送达。失败不抛错（降级），
+  /// 但调用方能知道没送达——关窗策略这类关键设置不能
+  /// 静默丢失，集成层会据此重试。
+  Future<bool> _invoke(String method, [Object? arguments]) async {
+    if (!Platform.isLinux) return false;
     try {
       await _channel.invokeMethod<void>(method, arguments);
+      return true;
     } on MissingPluginException {
       // 旧 runner / 测试环境：静默降级。
+      return false;
     } on PlatformException {
       // 窗口操作失败不打扰主流程。
+      return false;
     }
   }
 
@@ -61,8 +67,9 @@ final class LinuxWindowController {
   /// 显示并聚焦窗口（托盘点击、通知点击时用）。
   Future<void> presentWindow() => _invoke('presentWindow');
 
-  /// 关窗是否拦截为隐藏到托盘。仅托盘可用时集成层才会开启。
-  Future<void> setCloseToTray(bool enabled) =>
+  /// 关窗是否拦截为隐藏到托盘。仅托盘已注册时集成层才会开启。
+  /// 返回是否送达 runner，false 时集成层稍后重试。
+  Future<bool> setCloseToTray(bool enabled) =>
       _invoke('setCloseToTray', enabled);
 
   /// 真正退出（托盘菜单「退出」）。

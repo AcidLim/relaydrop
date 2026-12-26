@@ -158,13 +158,19 @@ jobs:
       # 未配置时跳过此步，构建自动回退 debug 签名，不报错。
       # 密钥与密码只经 GitHub Secrets 注入，永不入库、日志自动打码。
       - name: 还原正式签名密钥（已配置 Secrets 时）
-        if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        # 注意：step 的 if 条件里不能用 secrets 上下文（GitHub 会报
+        # Unrecognized named-value: 'secrets'），所以先映射到 env，
+        # 在脚本里判断是否已配置，未配置则跳过、回退 debug 签名。
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "未配置 KEYSTORE_BASE64，跳过正式签名，回退 debug 签名"
+            exit 0
+          fi
           echo "$KEYSTORE_BASE64" | base64 -d > client/android/app/release.jks
           cat > client/android/key.properties <<EOF
           storePassword=$KEYSTORE_PASSWORD

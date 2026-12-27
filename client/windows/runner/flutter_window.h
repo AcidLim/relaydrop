@@ -13,7 +13,10 @@
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
-  explicit FlutterWindow(const flutter::DartProject& project);
+  // |start_hidden| 为真时（开机自启带 --hidden）首帧不显示窗口，只进托盘；
+  // 托盘注册失败时 Dart 集成层会 presentWindow 降级显示。
+  explicit FlutterWindow(const flutter::DartProject& project,
+                         bool start_hidden = false);
   virtual ~FlutterWindow();
 
  protected:
@@ -26,6 +29,9 @@ class FlutterWindow : public Win32Window {
  private:
   // The project to run.
   flutter::DartProject project_;
+
+  // 静默启动：首帧回调不 Show，避免把 main 的隐藏顶回去。
+  bool start_hidden_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;

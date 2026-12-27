@@ -268,6 +268,25 @@ jobs:
       # 其余 job 保持只读。
       contents: write
     steps:
+      - uses: actions/checkout@v4
+      - name: 从 CHANGELOG 提取本版本更新内容
+        id: notes
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "提取 CHANGELOG 中 $VERSION 小节"
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" {flag=1; next}
+            /^## \[/ {flag=0}
+            flag {print}
+          ' CHANGELOG.md > release-notes.md
+          # 去掉首尾空行后判断是否提取到内容
+          if [ -s release-notes.md ] && grep -q '[^[:space:]]' release-notes.md; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            cat release-notes.md
+          else
+            echo "CHANGELOG 中未找到 $VERSION 小节，回退自动生成说明"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: 收集四个平台的构建产物
         uses: actions/download-artifact@v4
         with:
@@ -280,10 +299,23 @@ jobs:
           ls -la
           sha256sum relaydrop-android.apk relaydrop-linux-x64.tar.gz relaydrop-windows-x64.zip relaydrop-server-linux-amd64.tar.gz > checksums.txt
           cat checksums.txt
-      - name: 创建 Release 并上传产物
+      - name: 创建 Release 并上传产物（说明来自 CHANGELOG）
+        if: steps.notes.outputs.found == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          # 自动生成 Release 说明（自上个 tag 以来的提交/PR 列表）
+          # Release 正文用 CHANGELOG.md 中对应版本小节
+          body_path: release-notes.md
+          files: |
+            release-assets/relaydrop-android.apk
+            release-assets/relaydrop-linux-x64.tar.gz
+            release-assets/relaydrop-windows-x64.zip
+            release-assets/relaydrop-server-linux-amd64.tar.gz
+            release-assets/checksums.txt
+      - name: 创建 Release 并上传产物（回退自动生成说明）
+        if: steps.notes.outputs.found != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          # CHANGELOG 未写该版本时，自动生成说明（提交/PR 列表）
           generate_release_notes: true
           files: |
             release-assets/relaydrop-android.apk

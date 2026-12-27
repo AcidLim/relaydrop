@@ -335,7 +335,7 @@ class SettingsPage extends ConsumerWidget {
         const Card(
           child: ListTile(
             leading: Icon(Icons.swap_horiz_outlined),
-            title: Text('RelayDrop 1.0.0'),
+            title: Text('RelayDrop 1.0.1'),
             subtitle: Text('自托管多端文件传输 · 给设备发快递，服务器是驿站'),
           ),
         ),

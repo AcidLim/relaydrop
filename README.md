@@ -46,7 +46,7 @@ credentials that can be revoked individually.
 | CLI client | ✅ |
 | macOS / iOS | Planned |
 
-Current version: **1.0.0**.
+Current version: **1.0.1**.
 
 ## Quick start
 

@@ -187,6 +187,50 @@ void main() {
       expect(await storage.read('k'), 'v');
     });
 
+    // env off 写新值不碰钥匙串，但留待清理标记；重新启用后
+    // 首次读清掉钥匙串旧值、读文件新值，旧 token 不复活。
+    test('强制文件后端写入后重新启用，旧钥匙串值不复活', () async {
+      final keyring = <String, String>{'k': 'old-token'};
+      final fallback = _MemoryStorage();
+      var runnerCalled = false;
+      Future<({int exitCode, String stdout, String stderr})> runner(
+        List<String> args, {
+        String? stdin,
+      }) async {
+        runnerCalled = true;
+        final key = args.last;
+        switch (args.first) {
+          case 'lookup':
+            final value = keyring[key];
+            return value == null
+                ? (exitCode: 1, stdout: '', stderr: '')
+                : (exitCode: 0, stdout: '$value\n', stderr: '');
+          case 'clear':
+            keyring.remove(key);
+            return (exitCode: 0, stdout: '', stderr: '');
+          default:
+            return (exitCode: 2, stdout: '', stderr: 'bad args');
+        }
+      }
+
+      final forced = LinuxSecureStorage(
+        fallback: fallback,
+        secretServiceEnabled: false,
+        runner: runner,
+      );
+      await forced.write('k', 'new-token');
+      expect(runnerCalled, isFalse);
+      expect(await forced.read('k'), 'new-token');
+      expect(runnerCalled, isFalse);
+
+      final restarted = LinuxSecureStorage(
+        fallback: fallback,
+        runner: runner,
+      );
+      expect(await restarted.read('k'), 'new-token');
+      expect(keyring, isEmpty);
+    });
+
     // #19 回归：本进程已判定 Secret Service 不可用后，
     // delete 仍须强制尝试清理钥匙串，不能跳过。
     test('delete 强制清理钥匙串，不因已判定不可用而跳过', () async {

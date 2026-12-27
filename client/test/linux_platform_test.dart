@@ -186,6 +186,108 @@ void main() {
       expect(runnerCalled, isFalse);
       expect(await storage.read('k'), 'v');
     });
+
+    // #19 回归：本进程已判定 Secret Service 不可用后，
+    // delete 仍须强制尝试清理钥匙串，不能跳过。
+    test('delete 强制清理钥匙串，不因已判定不可用而跳过', () async {
+      final keyring = <String, String>{'device_token': 'old-token'};
+      var available = false;
+      final fallback = _MemoryStorage();
+      final storage = LinuxSecureStorage(
+        fallback: fallback,
+        runner: (args, {stdin}) async {
+          if (!available) {
+            return (exitCode: 1, stdout: '', stderr: 'no provider');
+          }
+          final key = args.last;
+          switch (args.first) {
+            case 'store':
+              keyring[key] = stdin!;
+              return (exitCode: 0, stdout: '', stderr: '');
+            case 'lookup':
+              final value = keyring[key];
+              return value == null
+                  ? (exitCode: 1, stdout: '', stderr: '')
+                  : (exitCode: 0, stdout: '$value\n', stderr: '');
+            case 'clear':
+              keyring.remove(key);
+              return (exitCode: 0, stdout: '', stderr: '');
+            default:
+              return (exitCode: 2, stdout: '', stderr: 'bad args');
+          }
+        },
+      );
+
+      // 不可用期间降级写文件，本进程判定不可用。
+      await storage.write('device_token', 'file-token');
+      expect(storage.backendLabel, contains('0600'));
+
+      // 钥匙串恢复后同一进程内 delete：必须真清钥匙串。
+      available = true;
+      await storage.delete('device_token');
+      expect(keyring, isEmpty);
+      expect(await fallback.read('device_token'), isNull);
+      expect(await storage.read('device_token'), isNull);
+    });
+
+    // #19 回归：删除时钥匙串不可用不报错、不残留读回；
+    // 恢复后（新进程）旧 token 被清理，不复活。
+    test('删除时不可用留待清理标记，恢复后旧 token 不复活', () async {
+      final keyring = <String, String>{'device_token': 'old-token'};
+      var available = false;
+      final fallback = _MemoryStorage({'device_token': 'file-token'});
+      SecretToolRunner runner() => (args, {stdin}) async {
+            if (!available) {
+              return (exitCode: 1, stdout: '', stderr: 'no provider');
+            }
+            final key = args.last;
+            switch (args.first) {
+              case 'lookup':
+                final value = keyring[key];
+                return value == null
+                    ? (exitCode: 1, stdout: '', stderr: '')
+                    : (exitCode: 0, stdout: '$value\n', stderr: '');
+              case 'clear':
+                keyring.remove(key);
+                return (exitCode: 0, stdout: '', stderr: '');
+              default:
+                return (exitCode: 2, stdout: '', stderr: 'bad args');
+            }
+          };
+
+      final storage = LinuxSecureStorage(fallback: fallback, runner: runner());
+      // 不可用时删除不抛错，文件副本已删，旧值读不回来。
+      await storage.delete('device_token');
+      expect(await fallback.read('device_token'), isNull);
+      expect(await storage.read('device_token'), isNull);
+      expect(keyring['device_token'], 'old-token'); // 尚清不掉
+
+      // 钥匙串恢复 + 新进程实例：首次读先清理旧值，不复活。
+      available = true;
+      final restarted =
+          LinuxSecureStorage(fallback: fallback, runner: runner());
+      expect(await restarted.read('device_token'), isNull);
+      expect(keyring, isEmpty);
+      // 标记已清，后续正常读写不受影响。
+      expect(fallback.values, isEmpty);
+    });
+
+    // #19：强制文件后端（env off）时 delete 仍清钥匙串旧值。
+    test('强制文件后端时 delete 仍清理钥匙串', () async {
+      final keyring = <String, String>{'k': 'old-token'};
+      final fallback = _MemoryStorage({'k': 'v'});
+      final storage = LinuxSecureStorage(
+        fallback: fallback,
+        secretServiceEnabled: false,
+        runner: (args, {stdin}) async {
+          if (args.first == 'clear') keyring.remove(args.last);
+          return (exitCode: 0, stdout: '', stderr: '');
+        },
+      );
+      await storage.delete('k');
+      expect(keyring, isEmpty);
+      expect(await fallback.read('k'), isNull);
+    });
   });
 
   test('fileUriToPath 解码百分号、拒绝非 file URI', () {
@@ -427,11 +529,11 @@ void main() {
       const channel = MethodChannel('relaydrop/linux');
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (call) async {
-            if (call.method == 'setCloseToTray') {
-              closeToTrayCalls.add(call.arguments as bool);
-            }
-            return null;
-          });
+        if (call.method == 'setCloseToTray') {
+          closeToTrayCalls.add(call.arguments as bool);
+        }
+        return null;
+      });
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(channel, null);
@@ -536,7 +638,7 @@ final class _FakeWatcher extends DBusObject {
 
 final class _FakeNotifications extends DBusObject {
   _FakeNotifications()
-    : super(DBusObjectPath('/org/freedesktop/Notifications'));
+      : super(DBusObjectPath('/org/freedesktop/Notifications'));
 
   List<DBusValue>? lastNotify;
 
@@ -560,7 +662,7 @@ final class _FakeNotifications extends DBusObject {
 
 final class _FakePortal extends DBusObject {
   _FakePortal({required this.busClient, required this.uris})
-    : super(DBusObjectPath('/org/freedesktop/portal/desktop'));
+      : super(DBusObjectPath('/org/freedesktop/portal/desktop'));
 
   final DBusClient busClient;
   final List<String> uris;

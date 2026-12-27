@@ -14,7 +14,7 @@
 
 ### P0 — 优先修复
 
-- [ ] #19 [P0] 修复 Linux Secret Service 删除遗漏（`client/lib/platform/linux/linux_secure_storage.dart`，降级存储期间可能残留旧 Token）
+- [x] #19 [P0] 修复 Linux Secret Service 删除遗漏（`client/lib/platform/linux/linux_secure_storage.dart`，降级存储期间可能残留旧 Token）
 - [ ] #20 [P0] 收紧 Docker 数据目录权限（`deploy/Dockerfile`，`/data` 0700、SQLite 0600，含 staging/临时文件；Docker 首跑需实跑验证）
 
 ### P1 — 重要改进

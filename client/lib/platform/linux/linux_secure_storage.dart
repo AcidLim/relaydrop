@@ -16,7 +16,10 @@
 /// 复杂度与出错面都大得多；secret-tool 是 libsecret 官方
 /// CLI，值经 stdin 传入、不出现在进程参数里。
 /// 环境变量 `RELAYDROP_SECRET_SERVICE=off` 可强制走文件后端
-/// （排查钥匙串问题时用）。
+/// （排查钥匙串问题时用）；但删除时仍会强制尝试清理钥匙串，
+/// 避免旧 token 在钥匙串恢复后「复活」。清理失败时在降级
+/// 存储里留待清理标记，下次读/写/删时先重试清理，标记存在
+/// 期间不读钥匙串里的旧值。
 library;
 
 import 'dart:convert';
@@ -73,6 +76,27 @@ final class LinuxSecureStorage implements SecureStorage {
   List<String> _attributes(String key) =>
       ['application', 'relaydrop', 'key', key];
 
+  /// 钥匙串清理失败时在降级存储里留的待清理标记键。
+  String _pendingDeleteKey(String key) => '$key.__pending_secret_delete__';
+
+  /// 强制尝试清理钥匙串里的 [key]（不受本进程已判定不可用、
+  /// 也不受强制文件后端开关影响）。成功（含本来就没有）时
+  /// 删掉待清理标记并返回 true；失败时留标记返回 false，
+  /// 不抛错、不阻塞调用方。
+  Future<bool> _forceClearSecret(String key) async {
+    final result = await _trySecret(
+      ['clear', ..._attributes(key)],
+      missIsOk: true,
+      force: true,
+    );
+    if (result.ok) {
+      await _fallback.delete(_pendingDeleteKey(key));
+      return true;
+    }
+    await _fallback.write(_pendingDeleteKey(key), '1');
+    return false;
+  }
+
   /// 尝试一次 secret-tool 操作。
   /// 返回 (成功与否, stdout)。「查不到」不算失败——
   /// secret-tool lookup 未命中时退出码 1 且无 stderr 输出；
@@ -83,7 +107,7 @@ final class LinuxSecureStorage implements SecureStorage {
     bool missIsOk = false,
     bool force = false,
   }) async {
-    if (!_secretServiceEnabled || (!force && _secretUsable == false)) {
+    if (!force && (!_secretServiceEnabled || _secretUsable == false)) {
       return (ok: false, stdout: '');
     }
     try {
@@ -107,6 +131,13 @@ final class LinuxSecureStorage implements SecureStorage {
 
   @override
   Future<String?> read(String key) async {
+    if (await _fallback.read(_pendingDeleteKey(key)) != null) {
+      // 有待清理的旧值：先重试清理钥匙串；无论成败都只读
+      // 降级存储（删除后为空、降级写入后为新值），绝不把
+      // 钥匙串里的旧值读回来。
+      await _forceClearSecret(key);
+      return _fallback.read(key);
+    }
     final result = await _trySecret(
       ['lookup', ..._attributes(key)],
       missIsOk: true,
@@ -131,19 +162,26 @@ final class LinuxSecureStorage implements SecureStorage {
       stdin: value,
     );
     if (result.ok) {
-      // 已进钥匙串，删掉文件里的旧副本，避免两处不一致。
+      // 已进钥匙串，删掉文件里的旧副本与待清理标记，
+      // 避免两处不一致。
       await _fallback.delete(key);
+      await _fallback.delete(_pendingDeleteKey(key));
       return;
     }
-    // 降级写文件前尽力清掉钥匙串里的旧值，防止之后钥匙串
-    // 恢复时读到过期 token（清不掉也不阻塞写入）。
-    await _trySecret(['clear', ..._attributes(key)], force: true);
+    // 降级写文件前强制清掉钥匙串里的旧值，防止之后钥匙串
+    // 恢复时读到过期 token；清不掉则留待清理标记，
+    // 标记存在期间 read 只认文件里的新值（不阻塞写入）。
+    await _forceClearSecret(key);
     await _fallback.write(key, value);
   }
 
   @override
   Future<void> delete(String key) async {
-    await _trySecret(['clear', ..._attributes(key)]);
+    // 与 write 的降级路径一致：强制尝试清理钥匙串，不因
+    // 本进程已判定不可用或强制文件后端而跳过；清理失败
+    // 留待清理标记，钥匙串恢复后下次读/写/删时重试，
+    // 期间旧值不会被读回。降级存储副本一并删除。
     await _fallback.delete(key);
+    await _forceClearSecret(key);
   }
 }

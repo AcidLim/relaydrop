@@ -110,6 +110,15 @@
 
 ### F-03（低）Linux token 降级存储的残留与窗口
 
+> 修复状态（2026-12-27，Issue #19）：问题 1 已修复——
+> `delete()` 与 `write()` 降级路径一致，强制尝试清理
+> Secret Service 与降级存储两处（不受本进程已判定不可用、
+> 也不受强制文件后端开关影响）；清理失败时在降级存储留
+> 待清理标记，标记存在期间 `read()` 只认降级存储并重试
+> 清理，旧 token 不再复活。回归测试覆盖「已判定不可用后
+> 恢复时删除」「删除时不可用→恢复后不复活」「强制文件
+> 后端时删除仍清理」。问题 2、3 未在本项范围内，仍待处理。
+
 - **位置**：`client/lib/platform/linux/linux_secure_storage.dart`；
   `client/lib/platform/local_files.dart` `FileSecureStorage`。
 - **问题**：

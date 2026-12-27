@@ -16,10 +16,11 @@
 /// 复杂度与出错面都大得多；secret-tool 是 libsecret 官方
 /// CLI，值经 stdin 传入、不出现在进程参数里。
 /// 环境变量 `RELAYDROP_SECRET_SERVICE=off` 可强制走文件后端
-/// （排查钥匙串问题时用）；但删除时仍会强制尝试清理钥匙串，
-/// 避免旧 token 在钥匙串恢复后「复活」。清理失败时在降级
-/// 存储里留待清理标记，下次读/写/删时先重试清理，标记存在
-/// 期间不读钥匙串里的旧值。
+/// （排查钥匙串问题时用）：读写不调用 secret-tool，只在降级
+/// 存储里留待清理标记，重新启用后首次读时清掉钥匙串旧值；
+/// 但删除时仍会强制尝试清理钥匙串，避免旧 token 在钥匙串
+/// 恢复后「复活」。清理失败时同样留待清理标记，下次读/写/删
+/// 时先重试清理，标记存在期间不读钥匙串里的旧值。
 library;
 
 import 'dart:convert';
@@ -134,8 +135,9 @@ final class LinuxSecureStorage implements SecureStorage {
     if (await _fallback.read(_pendingDeleteKey(key)) != null) {
       // 有待清理的旧值：先重试清理钥匙串；无论成败都只读
       // 降级存储（删除后为空、降级写入后为新值），绝不把
-      // 钥匙串里的旧值读回来。
-      await _forceClearSecret(key);
+      // 钥匙串里的旧值读回来。强制文件后端时不调用
+      // secret-tool，标记留待重新启用后首次读时清理。
+      if (_secretServiceEnabled) await _forceClearSecret(key);
       return _fallback.read(key);
     }
     final result = await _trySecret(
@@ -171,7 +173,13 @@ final class LinuxSecureStorage implements SecureStorage {
     // 降级写文件前强制清掉钥匙串里的旧值，防止之后钥匙串
     // 恢复时读到过期 token；清不掉则留待清理标记，
     // 标记存在期间 read 只认文件里的新值（不阻塞写入）。
-    await _forceClearSecret(key);
+    // 强制文件后端（env off）是排查开关，写时不调用
+    // secret-tool，只留标记，重新启用后首次读时再清理。
+    if (_secretServiceEnabled) {
+      await _forceClearSecret(key);
+    } else {
+      await _fallback.write(_pendingDeleteKey(key), '1');
+    }
     await _fallback.write(key, value);
   }
 
